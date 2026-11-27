@@ -32,11 +32,6 @@ def sql_activation_test(node):
     def total(database, expected):
         assert node.pg("SET prism.require_mirror=on; SELECT sum(amount) FROM orders;", database) == str(expected)
 
-    def port(database):
-        return int(node.pg(
-            "SELECT substring(prism.reader_sql() FROM 'quack:127[.]0[.]0[.]1:([0-9]+)');", database
-        ))
-
     def slot_count(expected):
         wait_for(lambda: node.pg(
             "SELECT count(*) FROM pg_replication_slots WHERE plugin='pg_prism' AND NOT temporary;"
@@ -61,7 +56,7 @@ def sql_activation_test(node):
 
         node.pg("SELECT prism.create_mirror('orders');")
         ready("postgres")
-        first_port = port("postgres")
+        first_port = node.quack_port("postgres")
         first_pid = node.pg("SELECT worker_pid FROM prism.node_status;")
         assert node.pg("SHOW effective_wal_level;") == "logical"
         assert "pg_prism" not in node.pg("SHOW output_plugin_libraries;")
@@ -73,7 +68,7 @@ def sql_activation_test(node):
         assert node.pg("SELECT state FROM prism.status;", "Reporting East") == "stopped"
         node.pg("SELECT prism.create_mirror('orders');", "Reporting East")
         ready("Reporting East")
-        assert port("Reporting East") != first_port
+        assert node.quack_port("Reporting East") != first_port
         assert node.pg("SELECT pg_postmaster_start_time();", "Reporting East") == started_at
         assert node.pg("SELECT worker_pid FROM prism.node_status;") == first_pid
         assert len(list(mirror_directory.glob("prism_*.duckdb"))) == 2
@@ -180,6 +175,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="prism-sql-activation-", dir="/tmp") as directory:
         root = Path(directory).resolve()
         bindir = args.pg_bin.resolve()
-        sql_activation_test(SqlActivationNode(bindir, None, root / "sql", 0))
-        standby_activation_test(SqlActivationNode(bindir, None, root / "source", 0),
-                                SqlActivationNode(bindir, None, root / "standby", 0))
+        sql_activation_test(SqlActivationNode(bindir, None, root / "sql"))
+        standby_activation_test(SqlActivationNode(bindir, None, root / "source"),
+                                SqlActivationNode(bindir, None, root / "standby"))

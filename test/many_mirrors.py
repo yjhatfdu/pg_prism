@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 from recovery import Node
-from smoke import free_port, wait_for
+from smoke import wait_for
 
 
 def many_mirrors_test(node):
@@ -90,5 +90,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="prism-many-mirrors-", dir="/tmp") as directory:
         extensions = args.duckdb_extension_dir.resolve() if args.duckdb_extension_dir else None
-        many_mirrors_test(Node(args.pg_bin.resolve(), extensions, Path(directory).resolve(), free_port()))
+        many_mirrors_test(Node(args.pg_bin.resolve(), extensions, Path(directory).resolve()))
     print("PASS: 150 mirrors, 89 queued rebuilds, routed joins, CDC, drop, and persistent-slot restart")

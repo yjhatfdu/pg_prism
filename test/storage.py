@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 
 from recovery import Node
-from smoke import free_port, run, wait_for
+from smoke import run, wait_for
 
 
 def storage_test(node):
@@ -106,5 +106,5 @@ if __name__ == "__main__":
     parser.add_argument("--pg-bin", type=Path, required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="prism-storage-", dir="/tmp") as directory:
-        storage_test(Node(args.pg_bin.resolve(), None, Path(directory).resolve(), free_port()))
+        storage_test(Node(args.pg_bin.resolve(), None, Path(directory).resolve()))
     print("PASS: file usage, checkpointed data, privileges, upgrade and database isolation")

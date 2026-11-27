@@ -13,7 +13,7 @@ import tempfile
 import time
 
 from recovery import Node
-from smoke import free_port, run, wait_for
+from smoke import run, wait_for
 
 
 HERE = Path(__file__).resolve().parent
@@ -130,7 +130,7 @@ def concurrent_changes(writer, rows):
 
 
 def run_trial(args, root, bindir, *, mode, layout, concurrent, standby=False, audit=False):
-    source = ExperimentNode(bindir, args.extension_dir, root / "primary", free_port())
+    source = ExperimentNode(bindir, args.extension_dir, root / "primary")
     mirror = source
     before = root / "before.csv"
     initial = root / "initial.csv"
@@ -161,7 +161,7 @@ def run_trial(args, root, bindir, *, mode, layout, concurrent, standby=False, au
             "SELECT oid,'orders'::regclass::oid FROM pg_database WHERE datname=current_database();"
         ).split("|")
         if standby:
-            mirror = ExperimentNode(bindir, args.extension_dir, root / "standby", free_port())
+            mirror = ExperimentNode(bindir, args.extension_dir, root / "standby")
             run([bindir / "pg_basebackup", *source.connection, "-D", mirror.data, "-Xs", "-R", "-C",
                  "-S", "prism_physical", "-c", "fast"], timeout=120)
             mirror.configure()

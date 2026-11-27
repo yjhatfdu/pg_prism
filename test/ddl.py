@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 
 from recovery import Node
-from smoke import free_port, wait_for
+from smoke import wait_for
 
 
 def ddl_test(node):
@@ -148,5 +148,5 @@ if __name__ == "__main__":
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="prism-ddl-", dir="/tmp") as directory:
         ddl_test(Node(options.pg_bin.resolve(), options.duckdb_extension_dir.resolve(),
-                      Path(directory).resolve(), free_port()))
+                      Path(directory).resolve()))
     print("PASS: typed schema, in-place and rewriting DDL, transactional DDL, truncation and unaffected mirror")

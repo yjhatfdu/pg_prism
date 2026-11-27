@@ -5,11 +5,11 @@ import argparse
 from pathlib import Path
 import tempfile
 
-from smoke import config_path, free_port, run, wait_for
+from smoke import config_path, run, wait_for
 
 
 class Node:
-    def __init__(self, bindir, extensions, root, quack_port):
+    def __init__(self, bindir, extensions, root):
         self.bindir = bindir
         self.data = root / "data"
         self.sockets = root / "socket"
@@ -17,7 +17,6 @@ class Node:
         self.log = root / "postgres.log"
         self.sockets.mkdir(parents=True, mode=0o700)
         self.mirrors.mkdir(mode=0o700)
-        self.quack_port = quack_port
         self.extensions = extensions
         self.pg_ctl = [bindir / "pg_ctl", "-D", self.data, "-w"]
         self.connection = ["-h", self.sockets, "-p", "5432", "-U", "prism_test"]
@@ -39,7 +38,6 @@ class Node:
                 "output_plugin_libraries = 'pgoutput,test_decoding,pg_prism'\n"
                 "prism.database = 'postgres'\n"
                 f"prism.directory = {config_path(self.mirrors)}\n"
-                f"prism.quack_port = {self.quack_port}\n"
                 "prism.poll_ms = 30\n"
             )
             if self.extensions:
@@ -66,14 +64,16 @@ class Node:
             f"SELECT {projection} FROM duckdb.query(:'mirror_sql') AS r;"
         )
 
+    def quack_port(self, database="postgres"):
+        return int(self.pg(
+            "SELECT substring(prism.reader_sql() FROM 'quack:127[.]0[.]0[.]1:([0-9]+)');", database
+        ))
+
 
 def recovery_test(bindir, extensions, root):
-    ports = set()
-    while len(ports) < 3:
-        ports.add(free_port())
     primary, restored, standby = (
-        Node(bindir, extensions, root / name, port)
-        for name, port in zip(("primary", "restored", "standby"), ports)
+        Node(bindir, extensions, root / name)
+        for name in ("primary", "restored", "standby")
     )
     try:
         primary.initialize()
@@ -122,6 +122,7 @@ def recovery_test(bindir, extensions, root):
             return standby.pg("SELECT state, node_role FROM prism.status;")
 
         wait_for(standby_status, "ready|standby", timeout=30)
+        assert len({primary.quack_port(), restored.quack_port(), standby.quack_port()}) == 3
         assert standby.pg("SELECT source_oid::oid FROM prism.mirrors;") == initial_oid
         assert standby.read_mirror() == "1|10\n2|20"
         assert standby.pg("SELECT snapshot_rows, snapshot_complete FROM prism.status;") == "2|t"

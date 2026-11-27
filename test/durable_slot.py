@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 
 from recovery import Node
-from smoke import free_port, run, wait_for
+from smoke import run, wait_for
 
 
 def durable_slot_test(node):
@@ -120,4 +120,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="prism-durable-slot-", dir="/tmp") as directory:
         durable_slot_test(Node(args.pg_bin.resolve(), args.duckdb_extension_dir.resolve(),
-                               Path(directory).resolve(), free_port()))
+                               Path(directory).resolve()))

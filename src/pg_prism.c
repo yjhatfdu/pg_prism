@@ -163,7 +163,7 @@ read_database_config(void)
         names = list_make1(prism_database);
 
     prism_database_count = list_length(names);
-    if (prism_database_count > 65536 - prism_quack_port)
+    if (prism_quack_port && prism_database_count > 65536 - prism_quack_port)
         ereport(FATAL, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("prism.quack_port leaves too few consecutive ports for prism.databases")));
     if (prism_multi_database && prism_database_count >= max_worker_processes)
@@ -322,7 +322,7 @@ prism_connect_worker(Datum arg)
         prism_shared->last_worker_error[0] = '\0';
     }
     LWLockRelease(&prism_shared->mutex);
-    return prism_automatic_databases() ? 0 : prism_quack_port + index;
+    return prism_automatic_databases() || !prism_quack_port ? 0 : prism_quack_port + index;
 }
 
 typedef struct PrismChildWorker
@@ -689,8 +689,8 @@ _PG_init(void)
     DefineCustomStringVariable("prism.extension_directory", "Directory containing DuckDB extensions.",
                                NULL, &prism_extension_directory, bundled_extensions,
                                PGC_POSTMASTER, 0, NULL, NULL, NULL);
-    DefineCustomIntVariable("prism.quack_port", "First loopback TCP port for Prism mirrors.",
-                            NULL, &prism_quack_port, 9494, 1, 65535, PGC_POSTMASTER, 0, NULL, NULL, NULL);
+    DefineCustomIntVariable("prism.quack_port", "Base loopback TCP port for a fixed database list, or 0 for automatic allocation.",
+                            NULL, &prism_quack_port, 0, 0, 65535, PGC_POSTMASTER, 0, NULL, NULL, NULL);
     DefineCustomIntVariable("prism.poll_ms", "Delay while waiting for configuration or WAL.",
                             NULL, &prism_poll_ms, 100, 10, 10000, PGC_POSTMASTER, GUC_UNIT_MS, NULL, NULL, NULL);
     DefineCustomIntVariable("prism.batch_rows", "Distinct pending keys that trigger a CDC flush.",

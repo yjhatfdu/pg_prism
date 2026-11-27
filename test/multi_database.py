@@ -4,27 +4,11 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import socket
 import subprocess
 import tempfile
 
 from recovery import Node
 from smoke import config_path, wait_for
-
-
-def consecutive_ports():
-    for _ in range(50):
-        with socket.socket() as first, socket.socket() as second:
-            first.bind(("127.0.0.1", 0))
-            port = first.getsockname()[1]
-            if port == 65535:
-                continue
-            try:
-                second.bind(("127.0.0.1", port + 1))
-            except OSError:
-                continue
-            return port
-    raise RuntimeError("could not find two consecutive Quack ports")
 
 
 def multi_database_test(node):
@@ -76,6 +60,7 @@ def multi_database_test(node):
         with config.open("a") as settings:
             settings.write("prism.databases = " + config_path('postgres, "Reporting East"') + "\n")
         node.start()
+        assert node.pg("SHOW prism.quack_port;") == "0"
 
         for database in databases:
             if database == second:
@@ -93,7 +78,8 @@ def multi_database_test(node):
         assert set(line.split("|")[0] for line in slots.splitlines()) == set(databases), slots
         assert len(list(node.mirrors.glob("prism_*.duckdb"))) == 2
 
-        for offset, (database, expected) in enumerate(zip(databases, (30, 300))):
+        endpoints = set()
+        for database, expected in zip(databases, (30, 300)):
             routed_total(database, expected)
             plan = node.pg("SET prism.require_mirror=on; EXPLAIN (ANALYZE, COSTS OFF) " + query, database)
             assert "PrismMirrorScan" in plan and "HASH_JOIN" in plan
@@ -101,9 +87,12 @@ def multi_database_test(node):
                 "SELECT substring(prism.reader_sql(tab) FROM 'quack:127[.]0[.]0[.]1:([0-9]+)') "
                 "FROM (VALUES ('orders'::regclass), ('customers'::regclass)) AS r(tab);", database
             )
-            assert ports.splitlines() == [str(node.quack_port + offset)] * 2, ports
+            orders_port, customers_port = map(int, ports.splitlines())
+            assert 1 <= orders_port == customers_port <= 65535, ports
+            endpoints.add(orders_port)
             assert node.pg("SELECT database_name FROM prism.disk_usage WHERE total_bytes>0;", database) == database
             assert node.pg("SELECT count(checkpointed_data_bytes) FROM prism.table_disk_usage;", database) == "2"
+        assert len(endpoints) == 2
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             changed_first = pool.submit(apply, first, """
@@ -146,10 +135,27 @@ def multi_database_test(node):
         routed_total(second, 820)
         assert all(state(database) == worker_states[database] for database in databases)
 
-        second_pid = int(worker_states[second].split("|")[0])
-        assert node.pg(f"SELECT pg_terminate_backend({second_pid}, 5000);") == "t"
-        wait_ready(second, 0)
-        assert state(second) != worker_states[second]
+        with subprocess.Popen([*psql[:-1], second], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True) as reader:
+            try:
+                reader.stdin.write("SET prism.require_mirror=on; SET plan_cache_mode=force_generic_plan;"
+                                   "SELECT pg_backend_pid(); PREPARE report AS " + query + " EXECUTE report;\n")
+                reader.stdin.flush()
+                reader_pid = reader.stdout.readline().strip()
+                assert reader_pid.isdecimal() and reader.stdout.readline().strip() == "820"
+
+                second_pid = int(worker_states[second].split("|")[0])
+                assert node.pg(f"SELECT pg_terminate_backend({second_pid}, 5000);") == "t"
+                wait_ready(second, 0)
+                assert state(second) != worker_states[second]
+
+                reader.stdin.write("SELECT pg_backend_pid(); EXECUTE report;\n")
+                reader.stdin.flush()
+                assert reader.stdout.readline().strip() == reader_pid
+                assert reader.stdout.readline().strip() == "820"
+            finally:
+                reader.communicate(timeout=15)
+
         assert state(first) == worker_states[first]
         routed_total(first, 55)
         routed_total(second, 820)
@@ -178,6 +184,6 @@ if __name__ == "__main__":
     parser.add_argument("--pg-bin", type=Path, required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="prism-databases-", dir="/tmp") as directory:
-        node = Node(args.pg_bin.resolve(), None, Path(directory).resolve(), consecutive_ports())
+        node = Node(args.pg_bin.resolve(), None, Path(directory).resolve())
         multi_database_test(node)
     print("PASS: two databases with identical source OIDs, independent CDC, routing and rebuilds")

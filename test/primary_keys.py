@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 
 from recovery import Node
-from smoke import free_port, wait_for
+from smoke import wait_for
 
 
 def primary_key_test(node):
@@ -132,5 +132,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="prism-primary-keys-", dir="/tmp") as directory:
         primary_key_test(Node(args.pg_bin.resolve(), args.duckdb_extension_dir.resolve(),
-                              Path(directory).resolve(), free_port()))
+                              Path(directory).resolve()))
     print("PASS: text, UUID and composite keys, key updates, DDL, routing, restart and local single-table rebuild")

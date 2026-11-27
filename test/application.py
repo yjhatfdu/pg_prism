@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 
 from recovery import Node
-from smoke import free_port, wait_for
+from smoke import wait_for
 
 
 def application_test(node):
@@ -119,5 +119,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="prism-application-", dir="/tmp") as directory:
         extensions = args.duckdb_extension_dir.resolve() if args.duckdb_extension_dir else None
         application_test(Node(args.pg_bin.resolve(), extensions,
-                              Path(directory).resolve(), free_port()))
+                              Path(directory).resolve()))
     print("PASS: generic/custom and protocol bindings, strict routing, commit watermark, and normal fallback")

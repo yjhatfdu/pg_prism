@@ -8,7 +8,7 @@ import re
 import tempfile
 
 from recovery import Node
-from smoke import free_port, wait_for
+from smoke import wait_for
 
 
 def explain_test(node):
@@ -97,5 +97,5 @@ if __name__ == "__main__":
     parser.add_argument("--pg-bin", type=Path, required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="prism-explain-", dir="/tmp") as directory:
-        explain_test(Node(args.pg_bin.resolve(), None, Path(directory).resolve(), free_port()))
+        explain_test(Node(args.pg_bin.resolve(), None, Path(directory).resolve()))
     print("PASS: text and structured DuckDB plans, single-pass profiling, optimized count, prepared plans, and fallback")

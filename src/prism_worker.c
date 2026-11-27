@@ -412,6 +412,7 @@ start_quack(void)
     mirror_credentials.port = port;
     quack_stop_sql = psprintf("CALL quack_stop('quack:127.0.0.1:%d')", mirror_credentials.port);
     quack_started = true;
+    elog(LOG, "pg_prism Quack listening on 127.0.0.1:%d", port);
 }
 
 static bool

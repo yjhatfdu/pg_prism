@@ -4,6 +4,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import re
 import socket
 import subprocess
 import tempfile
@@ -27,12 +28,6 @@ def wait_for(fetch, expected, timeout=20):
     raise AssertionError(f"expected {expected!r}, got {value!r}")
 
 
-def free_port():
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        return listener.getsockname()[1]
-
-
 def config_path(path):
     return "'" + str(path).replace("'", "''").replace("\\", "\\\\") + "'"
 
@@ -41,7 +36,6 @@ def smoke(bindir, extension_dir, root):
     data = root / "pgdata"
     mirror_dir = root / "mirrors"
     mirror_dir.mkdir(mode=0o700)
-    quack_port = free_port()
 
     run([bindir / "initdb", "-D", data, "-U", "prism_test", "-A", "trust", "--no-locale", "-E", "UTF8"])
     with (data / "postgresql.conf").open("a") as config:
@@ -55,7 +49,6 @@ def smoke(bindir, extension_dir, root):
             f"prism.directory = {config_path(mirror_dir)}\n"
             f"prism.extension_directory = {config_path(extension_dir)}\n"
             f"duckdb.extension_directory = {config_path(extension_dir)}\n"
-            f"prism.quack_port = {quack_port}\n"
             "prism.poll_ms = 30\n"
             "prism.batch_rows = 3\n"
             "prism.flush_ms = 600\n"
@@ -293,6 +286,7 @@ def smoke(bindir, extension_dir, root):
             config.write("\nshared_preload_libraries = 'pg_duckdb,pg_prism'\n")
         run(pg_ctl + ["-l", log, "start"])
         wait_for(lambda: pg("SELECT state FROM prism.status;"), "invalid")
+        quack_port = int(re.findall(r"pg_prism Quack listening on 127\.0\.0\.1:(\d+)", log.read_text())[-1])
         with socket.create_connection(("127.0.0.1", quack_port), timeout=2):
             pass
         run(pg_ctl + ["-m", "fast", "stop"])
