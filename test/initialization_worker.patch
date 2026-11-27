@@ -1,0 +1,68 @@
+--- a/src/prism_worker.c
++++ b/src/prism_worker.c
+@@ -31,4 +31,6 @@
+ #include "tcop/tcopprot.h"
+ #include "utils/builtins.h"
++#include "utils/fmgrprotos.h"
++#include "utils/timestamp.h"
+ #include "utils/hsearch.h"
+ #include "utils/guc.h"
+@@ -796,6 +798,8 @@
+ }
+ 
+-static void
+-create_and_copy(PrismSource *source, PrismTable *table, Relation relation)
++#include "initialization_worker.h"
++
++static void
++create_and_copy(PrismSource *source, PrismTable *table, Relation relation, bool bootstrap)
+ {
+     table->schema = MemoryContextAlloc(TopMemoryContext, sizeof(*table->schema));
+@@ -804,5 +808,12 @@
+     create_duck_table(source->oid, table->schema, false);
+     create_duck_table(source->oid, table->schema, true);
+-    copy_heap(relation, table->schema, source);
++    if (bootstrap)
++        elog(LOG, "PRISM_INIT_SCAN " INT64_FORMAT, GetCurrentTimestamp());
++    if (bootstrap && experiment_scanner())
++        experiment_copy(relation, source);
++    else
++        copy_heap(relation, table->schema, source);
++    if (bootstrap)
++        elog(LOG, "PRISM_INIT_SCANNED " INT64_FORMAT, GetCurrentTimestamp());
+     if (source->invalid)
+         drop_mirror_table(source->oid);
+@@ -839,4 +850,5 @@
+     LogicalDecodingContext *init;
+     bool has_registrations;
++    instr_time started;
+ 
+     StartTransactionCommand();
+@@ -858,5 +870,7 @@
+     publish_worker(PRISM_BUILDING);
+ 
++    experiment_start(&started);
+     run_duckdb("BEGIN");
++    experiment_import_snapshot();
+     drop_mirror_objects();
+     run_duckdb("CREATE SCHEMA prism_mirror");
+@@ -865,5 +879,5 @@
+     {
+         Relation relation = table_open(sources[i].oid, NoLock);
+-        create_and_copy(&sources[i], &tables[i], relation);
++        create_and_copy(&sources[i], &tables[i], relation, true);
+         table_close(relation, NoLock);
+     }
+@@ -871,4 +885,5 @@
+         write_manifest();
+     run_duckdb("COMMIT");
++    experiment_finish(started);
+ 
+     /* Only persist a slot after there is a committed base image. */
+@@ -1282,5 +1297,5 @@
+     run_duckdb("BEGIN");
+     drop_mirror_table(live->oid);
+-    create_and_copy(source, table, relation);
++    create_and_copy(source, table, relation, false);
+     run_duckdb("COMMIT");
+     PopActiveSnapshot();

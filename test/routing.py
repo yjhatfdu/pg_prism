@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Compare PG Heap, pg_duckdb Heap scans, and shared DuckDB mirror queries."""
+
+import argparse
+from pathlib import Path
+import re
+import tempfile
+
+from recovery import Node
+from smoke import free_port, run, wait_for
+
+
+MIRROR = "Execution: Shared DuckDB via pg_duckdb and Quack"
+HEAP = "Execution: PostgreSQL Heap"
+EXPLAIN = "EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, TIMING OFF) "
+
+
+def route_test(node):
+    def assert_remote(plan, *sql_parts):
+        assert "Custom Scan (PrismMirrorScan)" in plan and MIRROR in plan, plan
+        assert "(never executed)" in plan, plan
+        sql = next(line for line in plan.splitlines() if "Mirror SQL:" in line)
+        assert all(part in sql for part in sql_parts), (sql, sql_parts)
+        assert "token=" not in plan and "/*prism:" not in plan, plan
+
+    def compare(label, query, pushdown=()):
+        native = node.pg(query + ";")
+        upstream = node.pg("SET duckdb.force_execution=on; " + query + ";")
+        assert native == upstream, (label, native, upstream)
+        assert "DuckDBScan" in node.pg("SET duckdb.force_execution=on; " + EXPLAIN + query + ";"), label
+        prism = node.pg("SET prism.enabled=on; " + query + ";")
+        assert prism == native, (label, prism, native)
+        explain = node.pg("SET prism.enabled=on; " + EXPLAIN + query + ";")
+        if pushdown:
+            assert_remote(explain, *pushdown)
+        else:
+            assert MIRROR not in explain, (label, explain)
+        print(f"{label}: {'mirror' if pushdown else 'PG fallback'}", flush=True)
+
+    def describe(options, query):
+        return node.pg(f"{options};\n{query}\n\\gdesc\n")
+
+    def reject(sql, message):
+        args = [node.bindir / "psql", "-XAtq", "-vON_ERROR_STOP=1", *node.connection, "-d", "postgres"]
+        result = run(args, sql, check=False)
+        assert result.returncode and message in result.stderr, result.stderr
+
+    try:
+        node.initialize()
+        node.start()
+        node.pg("CREATE ROLE prism_analytics; CREATE ROLE analyst; GRANT prism_analytics TO analyst;")
+        node.stop()
+        with (node.data / "postgresql.conf").open("a") as config:
+            config.write("duckdb.postgres_role = 'prism_analytics'\n"
+                         "prism.flush_at_wal_end = off\nprism.flush_ms = 2500\n")
+        node.start()
+        node.pg("""
+            CREATE EXTENSION pg_prism CASCADE;
+            SELECT duckdb.install_extension('httpfs', 'https://extensions.duckdb.org');
+            SELECT duckdb.install_extension('quack', 'https://extensions.duckdb.org');
+            CREATE TABLE sales(id bigint PRIMARY KEY, customer integer, amount bigint, memo varchar(80), active bool);
+            CREATE TABLE customers(id integer PRIMARY KEY, region integer);
+            CREATE TABLE heap_only(id integer PRIMARY KEY, flag integer);
+            CREATE SCHEMA branch;
+            CREATE TABLE branch.sales(id bigint PRIMARY KEY, amount bigint);
+            CREATE FUNCTION plus_ten(bigint) RETURNS bigint LANGUAGE sql IMMUTABLE
+            AS $$ SELECT $1 + 10 $$;
+            INSERT INTO sales VALUES (1,1,20,'first',true),(2,1,15,'O''Reilly',true),
+                 (3,2,NULL,'none',NULL),(4,3,7,'last',false),(5,NULL,9,'orphan',false);
+            INSERT INTO customers VALUES (1,10),(2,20),(3,10),(4,30);
+            INSERT INTO heap_only VALUES (1,1),(2,2);
+            INSERT INTO branch.sales VALUES (1,100),(4,200);
+            BEGIN;
+            SELECT prism.create_mirror('sales');
+            SELECT prism.create_mirror('customers');
+            SELECT prism.create_mirror('branch.sales');
+            COMMIT;
+            GRANT SELECT (id,customer) ON sales TO analyst;
+        """)
+        wait_for(lambda: node.pg("SELECT count(*) FROM prism.status WHERE state='ready'"), "3")
+        assert "PrismMirrorScan" not in node.pg(EXPLAIN + "SELECT count(*) FROM sales;")
+
+        compare("projection, filter, order, offset and limit",
+                "SELECT id,memo FROM sales WHERE id >= 1 ORDER BY id DESC LIMIT 2 OFFSET 1",
+                ("WHERE", "ORDER BY", "LIMIT 2", "OFFSET 1"))
+        compare("text equality and NULL predicates",
+                "SELECT id,memo FROM sales WHERE memo='O''Reilly' OR active IS NULL ORDER BY id",
+                ("'O''Reilly'", "IS NULL"))
+        compare("aggregate, group, having and null ordering",
+                "SELECT customer,count(*) AS n,sum(amount) AS total,min(id),max(id) FROM sales "
+                "GROUP BY customer HAVING count(*) >= 1 ORDER BY customer NULLS FIRST",
+                ("GROUP BY", "HAVING", "NULLS FIRST"))
+        compare("distinct aggregate", "SELECT count(DISTINCT customer) FROM sales", ("count(DISTINCT",))
+        compare("widened integer sum", "SELECT sum(customer) FROM sales", ("sum(customer)",))
+        compare("inner join and aggregate",
+                "SELECT c.region,count(*),sum(s.amount) FROM sales s JOIN customers c ON s.customer=c.id "
+                "WHERE s.id > 1 GROUP BY c.region ORDER BY c.region",
+                ("JOIN", "GROUP BY", "WHERE"))
+        compare("left join", "SELECT s.id,c.region FROM sales s LEFT JOIN customers c ON s.customer=c.id ORDER BY s.id",
+                ("LEFT JOIN",))
+        compare("join with an unmirrored relation",
+                "SELECT s.id,h.flag FROM sales s JOIN heap_only h ON s.customer=h.id ORDER BY s.id")
+        compare("CTE", "WITH grouped AS (SELECT customer,count(*) AS n FROM sales GROUP BY customer) "
+                "SELECT customer,n FROM grouped ORDER BY customer NULLS FIRST", ("WITH", "GROUP BY"))
+        compare("window", "SELECT id,row_number() OVER (PARTITION BY customer ORDER BY id) FROM sales ORDER BY id",
+                ("OVER", "PARTITION BY"))
+        compare("subquery", "SELECT s.id FROM (SELECT id,customer FROM sales WHERE amount > 5) s "
+                "ORDER BY s.customer DESC,s.id LIMIT 2", ("WHERE", "ORDER BY", "LIMIT 2"))
+        compare("integer arithmetic", "SELECT id, (amount + 1) * 2 - id FROM sales ORDER BY id", ("+", "*", "-"))
+        compare("nested unmirrored relation", "WITH t AS (SELECT id FROM heap_only) "
+                "SELECT count(*) FROM sales s JOIN t ON s.customer=t.id")
+
+        public_oid, branch_oid = node.pg("SELECT 'public.sales'::regclass::oid,'branch.sales'::regclass::oid;").split("|")
+        compare("OID mapping with duplicate names", "WITH sales AS MATERIALIZED "
+                "(SELECT id,amount FROM branch.sales) SELECT s.id,s.amount-o.amount FROM sales s "
+                "JOIN public.sales o ON s.id=o.id ORDER BY s.id",
+                (f"prism_mirror.r_{public_oid}", f"prism_mirror.r_{branch_oid}", "MATERIALIZED"))
+
+        division = "SELECT id,amount / 2 FROM sales ORDER BY id"
+        assert node.pg("SET prism.enabled=on; " + division) == node.pg(division)
+        assert MIRROR not in node.pg("SET prism.enabled=on; " + EXPLAIN + division)
+        custom_function = "SELECT plus_ten(id) FROM sales ORDER BY id"
+        assert node.pg("SET prism.enabled=on; " + custom_function) == node.pg(custom_function)
+        assert MIRROR not in node.pg("SET prism.enabled=on; " + EXPLAIN + custom_function)
+        case_sensitive_names = ('WITH "S" AS (SELECT id FROM sales), s AS (SELECT id FROM branch.sales) '
+                                'SELECT a.id,b.id FROM "S" a JOIN s b ON a.id=b.id ORDER BY a.id')
+        assert node.pg("SET prism.enabled=on; " + case_sensitive_names) == "1|1\n4|4"
+        assert MIRROR not in node.pg("SET prism.enabled=on; " + EXPLAIN + case_sensitive_names)
+        modifying_cte = ("WITH changed AS (UPDATE sales SET amount=0 WHERE id=-999 RETURNING id) "
+                         "SELECT count(*) FROM changed")
+        assert "PrismMirrorScan" not in node.pg("SET prism.enabled=on; " + EXPLAIN + modifying_cte)
+
+        query = "SELECT id AS identifier,memo,active FROM sales ORDER BY id"
+        assert describe("SET prism.enabled=on", query) == describe("SET prism.enabled=off", query)
+        query = "SELECT count(*) AS n,sum(amount) AS total FROM sales"
+        assert describe("SET prism.enabled=on", query) == describe("SET prism.enabled=off", query) == "n|bigint\ntotal|numeric"
+
+        cached = node.pg("SET plan_cache_mode=force_generic_plan; "
+                         "PREPARE report AS SELECT count(*) FROM sales; " + EXPLAIN + "EXECUTE report; "
+                         "SET prism.enabled=on; " + EXPLAIN + "EXECUTE report; "
+                         "SET prism.enabled=off; " + EXPLAIN + "EXECUTE report;")
+        assert len(re.findall(r"Execution: Shared DuckDB", cached)) == 1, cached
+        assert len(re.findall(r"Custom Scan \(PrismMirrorScan\)", cached)) == 1, cached
+        assert "6" == node.pg("SET prism.enabled=on; BEGIN; INSERT INTO sales(id) VALUES (10); "
+                              "SELECT count(*) FROM sales; ROLLBACK;")
+        assert MIRROR not in node.pg("SET prism.enabled=on; BEGIN; " + EXPLAIN + "SELECT count(*) FROM sales; ROLLBACK;")
+
+        assert_remote(node.pg("SET ROLE analyst; SET prism.enabled=on; " + EXPLAIN +
+                              "SELECT id,customer FROM sales ORDER BY id;"), "ORDER BY")
+        assert_remote(node.pg("SET ROLE analyst; SET prism.enabled=on; " + EXPLAIN +
+                              "WITH t AS (SELECT id,customer FROM sales) SELECT id FROM t ORDER BY customer,id;"),
+                      "WITH", "ORDER BY")
+        reject("SET ROLE analyst; SET prism.enabled=on; SELECT id,amount FROM sales;", "permission denied")
+        reject("SET ROLE analyst; SET prism.enabled=on; WITH t AS (SELECT id,amount FROM sales) "
+               "SELECT count(*) FROM t;", "permission denied")
+        node.pg("ALTER TABLE sales ENABLE ROW LEVEL SECURITY; "
+                "CREATE POLICY only_first ON sales TO analyst USING (id=1);")
+        assert node.pg("SET ROLE analyst; SET prism.enabled=on; SELECT id,customer FROM sales ORDER BY id;") == "1|1"
+        assert MIRROR not in node.pg("SET ROLE analyst; SET prism.enabled=on; " + EXPLAIN + "SELECT id FROM sales;")
+        node.pg("ALTER TABLE sales DISABLE ROW LEVEL SECURITY;")
+        wait_for(lambda: node.pg("SELECT state FROM prism.status WHERE source='sales'::regclass"), "ready")
+
+        reader = node.pg("SELECT prism.reader_sql('sales'::regclass);")
+        prefix, suffix = reader.split("', '", 1)
+        for query in ("SELECT 42", "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 42"):
+            forged = prefix + "', '/*prism:" + "0" * 64 + "*/ " + query + "', token=" + suffix.split("token=", 1)[1]
+            reject("SELECT duckdb.load_extension('quack');\nSELECT * FROM duckdb.query($sql$" + forged + "$sql$);",
+                   "Authorization failed")
+
+        after = node.pg("INSERT INTO sales(id) VALUES (100); SELECT pg_current_wal_flush_lsn();")
+        deferred = node.pg("""
+            SET prism.enabled=on;
+            SELECT count(*) FROM sales;
+            SET prism.max_lag_bytes=0;
+            SELECT count(*) FROM sales;
+        """)
+        assert deferred == "5\n6", deferred
+        assert HEAP in node.pg("SET prism.enabled=on; SET prism.max_lag_bytes=0; " + EXPLAIN +
+                               "SELECT count(*) FROM sales;"), "freshness fallback"
+        wait_for(lambda: node.pg(f"SELECT bool_and(applied_lsn >= '{after}') FROM prism.status;"), "t")
+        assert node.pg("SET prism.enabled=on; SELECT count(*) FROM sales;") == "6"
+
+        removed = node.pg("SET plan_cache_mode=force_generic_plan; SET prism.enabled=on; "
+                          "PREPARE report AS WITH t AS MATERIALIZED (SELECT id, customer FROM sales) "
+                          "SELECT id FROM t ORDER BY customer, id; " + EXPLAIN + "EXECUTE report; "
+                          "SELECT prism.drop_mirror('sales'::regclass::oid); "
+                          "DO $$ BEGIN FOR i IN 1..100 LOOP "
+                          "IF (SELECT state FROM prism.table_status('sales'::regclass::oid)) = 'invalid' THEN RETURN; END IF; "
+                          "PERFORM pg_sleep(0.02); END LOOP; RAISE EXCEPTION 'mirror still registered'; END $$; "
+                          + EXPLAIN + "EXECUTE report;")
+        assert MIRROR in removed and HEAP in removed, removed
+        assert removed.count("Custom Scan (PrismMirrorScan)") == 2, removed
+    except Exception:
+        if node.log.exists():
+            print("\n".join(node.log.read_text().splitlines()[-28:]))
+        raise
+    finally:
+        node.stop()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pg-bin", type=Path, required=True)
+    parser.add_argument("--duckdb-extension-dir", type=Path, required=True)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="prism-routing-", dir="/tmp") as directory:
+        route_test(Node(args.pg_bin.resolve(), args.duckdb_extension_dir.resolve(),
+                        Path(directory).resolve(), free_port()))
+    print("PASS: routing, pg_duckdb comparison, types, plan cache, ACLs, authorization and freshness")

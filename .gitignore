@@ -1,0 +1,9 @@
+.DS_Store
+*.o
+*.so
+*.dylib
+*.bc
+.deps/
+__pycache__/
+/results/
+/.duckdb-bundle/

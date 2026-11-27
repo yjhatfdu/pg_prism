@@ -1,0 +1,323 @@
+diff --git a/include/pgduckdb/pgduckdb_duckdb.hpp b/include/pgduckdb/pgduckdb_duckdb.hpp
+index 74318fa..4329d46 100644
+--- a/include/pgduckdb/pgduckdb_duckdb.hpp
++++ b/include/pgduckdb/pgduckdb_duckdb.hpp
+@@ -101,6 +101,7 @@ private:
+ 	duckdb::unique_ptr<duckdb::Connection> connection;
+ 	std::string default_dbname;
+ 	bool secrets_valid;
++	bool prism_bundle_loaded = false;
+ };
+ 
+ } // namespace pgduckdb
+diff --git a/include/pgduckdb/pgduckdb_ruleutils.h b/include/pgduckdb/pgduckdb_ruleutils.h
+index 05ca704..730bacd 100644
+--- a/include/pgduckdb/pgduckdb_ruleutils.h
++++ b/include/pgduckdb/pgduckdb_ruleutils.h
+@@ -11,6 +11,7 @@ typedef struct StarReconstructionContext {
+ char *pgduckdb_relation_name(Oid relid);
+ char *pgduckdb_function_name(Oid function_oid, bool *use_variadic_p);
+ char *pgduckdb_get_querydef(Query *);
++char *pgduckdb_prism_get_querydef(Query *, List *);
+ char *pgduckdb_get_tabledef(Oid relation_id);
+ char *pgduckdb_get_alter_tabledef(Oid relation_oid, AlterTableStmt *alter_stmt);
+ char *pgduckdb_get_rename_relationdef(Oid relation_oid, RenameStmt *rename_stmt);
+diff --git a/src/pgduckdb_duckdb.cpp b/src/pgduckdb_duckdb.cpp
+index b4c854d..0e1e628 100644
+--- a/src/pgduckdb_duckdb.cpp
++++ b/src/pgduckdb_duckdb.cpp
+@@ -35,6 +35,7 @@ extern "C" {
+ 
+ #include "catalog/namespace.h"
+ #include "common/file_perm.h"
++#include "fmgr.h"
+ #include "lib/stringinfo.h"
+ #include "miscadmin.h"        // superuser
+ #include "nodes/value.h"      // strVal
+@@ -91,6 +92,30 @@ ToString(char *value) {
+ 	config.SetOptionByName(#ddb_option_name, duckdb::Value(duckdb_##ddb_option_name));                                 \
+ 	elog(DEBUG2, "[PGDuckDB] Set DuckDB option: '" #ddb_option_name "'=%s", ToString(duckdb_##ddb_option_name).c_str());
+ 
++static bool
++LoadPrismBundle(duckdb::ClientContext &context) {
++	const char *directory = pg::GetConfigOption("prism.extension_directory", true);
++	auto configured = reinterpret_cast<bool (*)()>(*find_rendezvous_variable("pg_prism_database_is_configured"));
++	if (IsEmptyString(directory) || !configured || !configured()) {
++		return false;
++	}
++
++	auto httpfs = std::filesystem::path(directory) / "httpfs.duckdb_extension";
++	auto quack = std::filesystem::path(directory) / "quack.duckdb_extension";
++	std::error_code error;
++	if (!std::filesystem::is_regular_file(httpfs, error) || !std::filesystem::is_regular_file(quack, error)) {
++		return false;
++	}
++	DuckDBQueryOrThrow(context, ddb::LoadExtensionQuery(httpfs.string()));
++	DuckDBQueryOrThrow(context, ddb::LoadExtensionQuery(quack.string()));
++	return true;
++}
++
++static bool
++IsPrismBundleExtension(const std::string &name) {
++	return duckdb::StringUtil::CIEquals(name, "httpfs") || duckdb::StringUtil::CIEquals(name, "quack");
++}
++
+ void
+ DuckDBManager::Initialize() {
+ 	elog(DEBUG2, "(PGDuckDB/DuckDBManager) Creating DuckDB instance");
+@@ -230,6 +255,8 @@ DuckDBManager::Initialize() {
+ 		}
+ 	}
+ 
++	// Load packaged extensions before restricting filesystem access.
++	prism_bundle_loaded = LoadPrismBundle(context);
+ 	if (duckdb_autoinstall_known_extensions) {
+ 		InstallExtensions(context);
+ 	}
+@@ -303,7 +330,7 @@ DuckDBManager::LoadExtensions(duckdb::ClientContext &context) {
+ 	auto duckdb_extensions = ReadDuckdbExtensions();
+ 
+ 	for (auto &extension : duckdb_extensions) {
+-		if (extension.autoload) {
++		if (extension.autoload && !(prism_bundle_loaded && IsPrismBundleExtension(extension.name))) {
+ 			DuckDBQueryOrThrow(context, ddb::LoadExtensionQuery(extension.name));
+ 		}
+ 	}
+@@ -314,7 +341,9 @@ DuckDBManager::InstallExtensions(duckdb::ClientContext &context) {
+ 	auto duckdb_extensions = ReadDuckdbExtensions();
+ 
+ 	for (auto &extension : duckdb_extensions) {
+-		DuckDBQueryOrThrow(context, ddb::InstallExtensionQuery(extension.name, extension.repository));
++		if (!(prism_bundle_loaded && IsPrismBundleExtension(extension.name))) {
++			DuckDBQueryOrThrow(context, ddb::InstallExtensionQuery(extension.name, extension.repository));
++		}
+ 	}
+ }
+ 
+diff --git a/src/pgduckdb_node.cpp b/src/pgduckdb_node.cpp
+index 7c374ff..b5adb47 100644
+--- a/src/pgduckdb_node.cpp
++++ b/src/pgduckdb_node.cpp
+@@ -13,14 +13,19 @@
+ 
+ extern "C" {
+ #include "postgres.h"
++#include "fmgr.h"
++#include "catalog/pg_type_d.h"
+ #include "miscadmin.h"
+ #include "tcop/pquery.h"
+ #include "nodes/params.h"
+ #include "utils/ruleutils.h"
++
++#include "pgduckdb/pgduckdb_ruleutils.h"
+ }
+ 
+ #include "pgduckdb/pgduckdb_node.hpp"
+ #include "pgduckdb/pgduckdb_duckdb.hpp"
++#include "pgduckdb/pgduckdb_metadata_cache.hpp"
+ #include "pgduckdb/utility/cpp_wrapper.hpp"
+ #include "pgduckdb/utility/signal_guard.hpp"
+ 
+@@ -42,6 +47,7 @@ typedef struct DuckdbScanState {
+ 	const Query *query;
+ 	ParamListInfo params;
+ 	duckdb::Connection *duckdb_connection;
++	bool prism_remote;
+ 	duckdb::PreparedStatement *prepared_statement;
+ 	bool is_executed;
+ 	bool fetch_next;
+@@ -246,7 +252,7 @@ ExecuteQuery(DuckdbScanState *state) {
+ 	// result. This is required for cases like CTAS from a Postgres table, where allowing streaming results could lead
+ 	// to race conditions on Postgres resources.
+ 	// Checkout discussion: https://github.com/duckdb/pg_duckdb/discussions/866
+-	bool allow_stream_result = !pgduckdb::ContainsPostgresTable((Node *)state->query, NULL);
++	bool allow_stream_result = state->prism_remote || !pgduckdb::ContainsPostgresTable((Node *)state->query, NULL);
+ 	auto pending = prepared.Submit(named_values);
+ 	if (pending->HasError()) {
+ 		return pending->ThrowError();
+@@ -361,7 +367,7 @@ Duckdb_ExecCustomScan_Cpp(CustomScanState *node) {
+ 		TupleTableSlot *slot = duckdb_scan_state->css.ss.ss_ScanTupleSlot;
+ 		MemoryContext old_context;
+ 
+-		if (ActivePortal && ActivePortal->commandTag == CMDTAG_EXPLAIN) {
++		if (!duckdb_scan_state->prism_remote && ActivePortal && ActivePortal->commandTag == CMDTAG_EXPLAIN) {
+ 			ExecClearTuple(slot);
+ 			return slot;
+ 		}
+@@ -520,8 +526,97 @@ Duckdb_ExplainCustomScan(CustomScanState *node, List * /*ancestors*/, ExplainSta
+ 	InvokeCPPFunc(Duckdb_ExplainCustomScan_Cpp, node, es);
+ }
+ 
++/*
++ * Private integration with pg_prism. The PostgreSQL caller keeps the original
++ * plan, permission checks, and tuple descriptor. DuckDB only sees a generated
++ * read query over Quack. Reuse the normal query, streaming and conversion code.
++ */
++struct PgDuckdbPrismExecutor {
++	bool (*allowed)();
++	char *(*deparse)(Query *, List *);
++	void *(*start)(CustomScanState *, const char *);
++	bool (*fetch)(void *, TupleTableSlot **);
++	void (*finish)(void *);
++};
++
++static bool
++PrismExecutionAllowed() {
++	return pgduckdb::IsExtensionRegistered() && pgduckdb::IsDuckdbExecutionAllowed();
++}
++
++static void *
++PrismStart(CustomScanState *parent, const char *query) {
++	try {
++		auto connection = pgduckdb::DuckDBManager::CreateConnection();
++		auto loaded = connection->Query("LOAD quack");
++		if (loaded->HasError()) {
++			return nullptr;
++		}
++
++		auto prepared = connection->Prepare(query);
++		if (prepared->HasError()) {
++			return nullptr;
++		}
++		auto *slot = parent->ss.ss_ScanTupleSlot;
++		auto *desc = slot->tts_tupleDescriptor;
++		const auto &types = prepared->GetTypes();
++		if (types.size() != static_cast<size_t>(desc->natts)) {
++			return nullptr;
++		}
++		for (int i = 0; i < desc->natts; i++) {
++			Oid expected = TupleDescAttr(desc, i)->atttypid;
++			Oid received = pgduckdb::GetPostgresDuckDBType(types[i], false);
++			bool varchar_result = expected == VARCHAROID && received == TEXTOID;
++			// DuckDB widens integer SUM to HUGEINT. The normal converter
++			// checks the range when returning PostgreSQL bigint.
++			bool widened_sum = expected == INT8OID && types[i].id() == duckdb::LogicalTypeId::HUGEINT;
++			if (expected != received && !varchar_result && !widened_sum) {
++				return nullptr;
++			}
++		}
++
++		auto *state = new DuckdbScanState {};
++		state->css.ss.ss_ScanTupleSlot = slot;
++		state->css.ss.ps.ps_ExprContext = parent->ss.ps.ps_ExprContext;
++		state->duckdb_connection = connection.release();
++		state->prepared_statement = prepared.release();
++		state->prism_remote = true;
++		state->fetch_next = true;
++		return state;
++	} catch (const std::exception &) {
++		return nullptr;
++	}
++}
++
++static bool
++PrismFetch(void *handle, TupleTableSlot **slot) {
++	auto previous_context = CurrentMemoryContext;
++	try {
++		auto *state = static_cast<DuckdbScanState *>(handle);
++		*slot = Duckdb_ExecCustomScan_Cpp(&state->css);
++		return true;
++	} catch (const std::exception &) {
++		MemoryContextSwitchTo(previous_context);
++		return false;
++	}
++}
++
++static void
++PrismFinish(void *handle) {
++	auto *state = static_cast<DuckdbScanState *>(handle);
++
++	ReleaseDuckdbResources(state);
++	delete state->duckdb_connection;
++	delete state;
++}
++
++static PgDuckdbPrismExecutor prism_executor = {
++	PrismExecutionAllowed, pgduckdb_prism_get_querydef, PrismStart, PrismFetch, PrismFinish
++};
++
+ void
+ DuckdbInitNode() {
++	*find_rendezvous_variable("pg_duckdb.prism_executor_v2") = &prism_executor;
+ 	/* setup scan methods */
+ 	memset(&duckdb_scan_scan_methods, 0, sizeof(duckdb_scan_scan_methods));
+ 	duckdb_scan_scan_methods.CustomName = "DuckDBScan";
+diff --git a/src/pgduckdb_ruleutils.cpp b/src/pgduckdb_ruleutils.cpp
+index 267283d..218969d 100644
+--- a/src/pgduckdb_ruleutils.cpp
++++ b/src/pgduckdb_ruleutils.cpp
+@@ -47,6 +47,10 @@ extern "C" {
+ extern "C" {
+ bool outermost_query = true;
+ 
++// These are set only during a Prism deparse, in this PostgreSQL backend.
++static List *prism_mirror_relations;
++static bool prism_missing_relation;
++
+ char *
+ pgduckdb_function_name(Oid function_oid, bool *use_variadic_p) {
+ 	if (!pgduckdb::IsDuckdbOnlyFunction(function_oid)) {
+@@ -323,6 +327,9 @@ pgduckdb_reconstruct_star_step(StarReconstructionContext *ctx, ListCell *tle_cel
+ 
+ bool
+ pgduckdb_replace_subquery_with_view(Query *query, StringInfo buf) {
++	if (prism_mirror_relations) {
++		return false;
++	}
+ 	FuncExpr *func_expr = pgduckdb::GetDuckdbViewExprFromQuery(query);
+ 	if (!func_expr) {
+ 		/* Not a duckdb.view query, so we don't need to do anything */
+@@ -569,6 +576,12 @@ pgduckdb_db_and_schema_string(const char *postgres_schema_name, const char *duck
+  */
+ char *
+ pgduckdb_relation_name(Oid relation_oid) {
++	if (prism_mirror_relations) {
++		if (!list_member_oid(prism_mirror_relations, relation_oid)) {
++			prism_missing_relation = true;
++		}
++		return psprintf("prism_mirror.r_%u", relation_oid);
++	}
+ 	HeapTuple tp = SearchSysCache1(RELOID, ObjectIdGetDatum(relation_oid));
+ 	if (!HeapTupleIsValid(tp))
+ 		elog(ERROR, "cache lookup failed for relation %u", relation_oid);
+@@ -611,6 +624,40 @@ pgduckdb_get_querydef(Query *query) {
+ 	return result;
+ }
+ 
++/* The caller supplies only OIDs of validated mirror sources. */
++char *
++pgduckdb_prism_get_querydef(Query *query, List *relations) {
++	if (prism_mirror_relations || !relations) {
++		return nullptr;
++	}
++	bool saved_outermost = outermost_query;
++	int save_nestlevel = NewGUCNestLevel();
++	char *result = nullptr;
++
++	PG_TRY();
++	{
++		prism_mirror_relations = relations;
++		prism_missing_relation = false;
++		try {
++			result = pgduckdb_get_querydef(query);
++			if (prism_missing_relation) {
++				result = nullptr;
++			}
++		} catch (const std::exception &) {
++			result = nullptr;
++		}
++	}
++	PG_FINALLY();
++	{
++		prism_mirror_relations = NIL;
++		prism_missing_relation = false;
++		outermost_query = saved_outermost;
++		AtEOXact_GUC(false, save_nestlevel);
++	}
++	PG_END_TRY();
++	return result;
++}
++
+ /*
+  * pgduckdb_get_tabledef returns the definition of a given table. This
+  * definition includes table's schema, default column values, not null and check

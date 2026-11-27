@@ -2,6 +2,8 @@
 
 2026-11-26 · PostgreSQL 19.0 · macOS arm64
 
+本文记录最初的联通实验和当时规划的实现范围。当前版本的安装、SQL 在线启用和使用限制见 [README](../README.md)、[安装指南](install.md) 和 [查询路由](query-routing.md)。
+
 pg_prism 的权威数据保留在 PostgreSQL Heap。每个启用镜像的 PG 数据库在每个节点上由**一个 PostgreSQL background worker 持有一个持久化 DuckDB 实例**。Worker 在这个实例中启动 Quack，并持有本地写连接。各 PG backend 为镜像查询建立 Quack 客户端连接，将完整分析 SQL 发到共享实例执行。普通会话走 PG，分析会话显式开启 `prism.enabled` 后才尝试路由。
 
 写路径也在这个 worker 内。首次初始化从本地 Heap 的一致性快照批量导入，之后读本地 WAL 做逻辑解码，并用本地 DuckDB 写连接异步批量提交。物理复制传输 PG 数据，新热备到达一致状态后走同一初始化路径。全量重建用于初始化和失效恢复，在线查询和连续增量始终使用同一个共享实例。
