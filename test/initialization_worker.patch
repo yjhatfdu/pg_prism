@@ -7,7 +7,7 @@
 +#include "utils/timestamp.h"
  #include "utils/hsearch.h"
  #include "utils/guc.h"
-@@ -796,6 +798,8 @@
+@@ -835,6 +837,8 @@
  }
  
 -static void
@@ -17,7 +17,7 @@
 +static void
 +create_and_copy(PrismSource *source, PrismTable *table, Relation relation, bool bootstrap)
  {
-     table->schema = MemoryContextAlloc(TopMemoryContext, sizeof(*table->schema));
+     table->schema = describe_locked_source(relation);
 @@ -804,5 +808,12 @@
      create_duck_table(source->oid, table->schema, false);
      create_duck_table(source->oid, table->schema, true);

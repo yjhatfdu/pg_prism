@@ -96,7 +96,11 @@ WHERE plugin = 'pg_prism' AND database = current_database();
 
 批次按源表 OID 和主键合并，只保留每个键的最终状态。每轮最多扫描 4096 条 WAL 记录，行数和时间边界均在完整 WAL 记录之间检查。一条提交记录可能携带整个大事务。超过 100 万待写主键时 worker 会从新快照重建。各表的镜像变更和共享 `applied_lsn` 在同一个 DuckDB 事务提交，再确认 PostgreSQL 逻辑槽。`prism.flush_ms` 约束收集时间，提交到可见还包括发现 WAL、解码及 DuckDB 写入。
 
-Worker 根据 PostgreSQL OID 绑定源表，每张镜像的内部名称为 `prism_mirror.r_<oid>`。`prism.create_mirror(regclass)` 校验并登记表，worker 从 PG 目录生成列名、类型、`NOT NULL` 和主键，用 PG 快照直接扫描 Heap 并通过 DuckDB Appender 导入。源表可有最多 64 列，使用默认 replica identity 和不可延迟的主键。主键支持 `smallint`、`integer`、`bigint`、`text`、`varchar` 和 `uuid`，可混合组成复合键。字符串键须使用确定性排序规则。CDC 按完整主键合批，UPDATE 改动任一键列时记录旧键删除和新键写入。
+Worker 根据 PostgreSQL OID 绑定源表，每张镜像的内部名称为 `prism_mirror.r_<oid>`。`prism.create_mirror(regclass)` 校验并登记表，worker 从 PG 目录生成列名、类型、`NOT NULL` 和主键，用 PG 快照直接扫描 Heap 并通过 DuckDB Appender 导入。镜像按源表定义分配列，遵循 PostgreSQL Heap 的上限。PG 19 普通表最多 1,600 列，仍受单条元组大小限制。[PostgreSQL 19 限制](https://www.postgresql.org/docs/19/limits.html) · [宽表回归](../test/wide_tables.py)
+
+已有 64 列以内的镜像保留原有表结构指纹，升级后可以从现有镜像文件和逻辑槽恢复。
+
+源表使用默认 replica identity 和不可延迟的主键。主键支持 `smallint`、`integer`、`bigint`、`text`、`varchar` 和 `uuid`，可混合组成复合键。字符串键须使用确定性排序规则。CDC 按完整主键合批，UPDATE 改动任一键列时记录旧键删除和新键写入。
 
 当前初始化按行读取 Heap，由 Appender 在 worker 内批量写入，没有 libpq 或 Quack 往返。PG 19.0 实验构建已通过 DuckDB `postgres` 扩展的并行快照导入和 CDC 校验，覆盖主库及物理热备。`pg_duckdb` 的进程内扫描器也能沿用活动 PG 快照，可用于后续并行扫描和向量化导入实验。[Scanner 实验和吞吐结果](initialization-postgres-experiment.md) · [pg_duckdb 扫描器](https://github.com/duckdb/pg_duckdb/blob/4e921ffbe4a16b3caec6cf24ca0151fa9d88032d/src/scan/postgres_table_reader.cpp#L77)
 

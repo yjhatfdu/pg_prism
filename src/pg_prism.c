@@ -1029,7 +1029,7 @@ check_read_sources(const List *plans, const PrismSource *records)
         Oid oid = source->oid;
         uint64 expected = strtoull(strVal(lsecond(source_plan)), NULL, 10);
         Relation relation;
-        PrismSchema schema;
+        PrismSchema *schema;
         bool matches;
 
         if (source->schema_hash != expected || source->rebuilding ||
@@ -1038,8 +1038,13 @@ check_read_sources(const List *plans, const PrismSource *records)
         relation = try_table_open(oid, AccessShareLock);
         if (!relation)
             return "a source relation no longer exists";
-        matches = RelFileLocatorEquals(source->locator, relation->rd_locator) &&
-            prism_describe_source(relation, &schema) == NULL && prism_schema_hash(&schema) == expected;
+        matches = false;
+        if (RelFileLocatorEquals(source->locator, relation->rd_locator) &&
+            prism_describe_source(relation, &schema) == NULL)
+        {
+            matches = prism_schema_hash(schema) == expected;
+            pfree(schema);
+        }
         table_close(relation, NoLock);
         if (!matches)
             return "a source relation definition has changed";
@@ -1146,42 +1151,34 @@ supported_column(Form_pg_attribute column)
     }
 }
 
-const char *
-prism_describe_source(Relation relation, PrismSchema *schema)
+static int
+compare_column_names(const void *left, const void *right)
 {
-    TupleDesc desc = RelationGetDescr(relation);
-    Oid index_oid;
-    HeapTuple index_tuple;
-    Form_pg_index index;
-    AttrNumber keys[PRISM_MAX_COLUMNS];
+    return pg_strcasecmp(*(const char *const *) left, *(const char *const *) right);
+}
 
-    memset(schema, 0, sizeof(*schema));
-    if (relation->rd_rel->relkind != RELKIND_RELATION ||
-        relation->rd_rel->relam != HEAP_TABLE_AM_OID ||
-        relation->rd_rel->relpersistence != RELPERSISTENCE_PERMANENT ||
-        relation->rd_rel->relispartition || relation->rd_rel->relhassubclass ||
-        relation->rd_rel->relrowsecurity ||
-        relation->rd_rel->relreplident != REPLICA_IDENTITY_DEFAULT ||
-        IsCatalogRelation(relation))
-        return "pg_prism requires a standalone permanent heap table with default replica identity and no RLS";
+static bool
+column_names_distinct(const PrismSchema *schema)
+{
+    const char **names = palloc_array(const char *, schema->count);
+    bool distinct = true;
 
-    index_oid = RelationGetPrimaryKeyIndex(relation, false);
-    if (!OidIsValid(index_oid))
-        return "pg_prism requires a primary key";
+    for (int i = 0; i < schema->count; i++)
+        names[i] = schema->columns[i].name;
+    qsort(names, schema->count, sizeof(*names), compare_column_names);
+    for (int i = 1; i < schema->count; i++)
+        if (pg_strcasecmp(names[i - 1], names[i]) == 0)
+        {
+            distinct = false;
+            break;
+        }
+    pfree(names);
+    return distinct;
+}
 
-    index_tuple = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(index_oid));
-    if (!HeapTupleIsValid(index_tuple))
-        elog(ERROR, "cache lookup failed for index %u", index_oid);
-    index = (Form_pg_index) GETSTRUCT(index_tuple);
-    if (index->indisvalid && index->indimmediate &&
-        index->indnkeyatts > 0 && index->indnkeyatts <= PRISM_MAX_COLUMNS)
-    {
-        schema->key_count = index->indnkeyatts;
-        memcpy(keys, index->indkey.values, schema->key_count * sizeof(*keys));
-    }
-    ReleaseSysCache(index_tuple);
-    if (!schema->key_count)
-        return "pg_prism requires a valid non-deferrable primary key";
+static const char *
+describe_columns(TupleDesc desc, const AttrNumber *keys, PrismSchema *schema)
+{
     for (int i = 0; i < schema->key_count; i++)
         schema->key_indexes[i] = -1;
 
@@ -1193,8 +1190,6 @@ prism_describe_source(Relation relation, PrismSchema *schema)
 
         if (attribute->attisdropped)
             continue;
-        if (schema->count == PRISM_MAX_COLUMNS)
-            return "pg_prism supports up to 64 live columns per source";
         if (attribute->attgenerated || !supported_column(attribute))
             return "pg_prism source has an unsupported column type or generated column";
 
@@ -1220,10 +1215,6 @@ prism_describe_source(Relation relation, PrismSchema *schema)
         column->typmod = attribute->atttypmod;
         column->not_null = attribute->attnotnull;
 
-        /* DuckDB identifiers are case-insensitive, even when quoted. */
-        for (int j = 0; j < schema->count - 1; j++)
-            if (pg_strcasecmp(column->name, schema->columns[j].name) == 0)
-                return "pg_prism source has column names that collide in DuckDB";
         if (strcmp(column->name, "amount") == 0)
             schema->sum_amount = column->type == INT2OID || column->type == INT4OID ||
                 column->type == INT8OID || column->type == NUMERICOID;
@@ -1231,21 +1222,96 @@ prism_describe_source(Relation relation, PrismSchema *schema)
     for (int i = 0; i < schema->key_count; i++)
         if (schema->key_indexes[i] < 0)
             return "pg_prism primary key contains an unsupported attribute";
+    /* DuckDB identifiers are case-insensitive, even when quoted. */
+    if (!column_names_distinct(schema))
+        return "pg_prism source has column names that collide in DuckDB";
     return NULL;
+}
+
+const char *
+prism_describe_source(Relation relation, PrismSchema **result)
+{
+    TupleDesc desc = RelationGetDescr(relation);
+    Oid index_oid;
+    HeapTuple index_tuple;
+    Form_pg_index index;
+    AttrNumber keys[INDEX_MAX_KEYS];
+    int key_count = 0;
+    PrismSchema *schema;
+    const char *error;
+
+    *result = NULL;
+    if (relation->rd_rel->relkind != RELKIND_RELATION ||
+        relation->rd_rel->relam != HEAP_TABLE_AM_OID ||
+        relation->rd_rel->relpersistence != RELPERSISTENCE_PERMANENT ||
+        relation->rd_rel->relispartition || relation->rd_rel->relhassubclass ||
+        relation->rd_rel->relrowsecurity ||
+        relation->rd_rel->relreplident != REPLICA_IDENTITY_DEFAULT ||
+        IsCatalogRelation(relation))
+        return "pg_prism requires a standalone permanent heap table with default replica identity and no RLS";
+
+    index_oid = RelationGetPrimaryKeyIndex(relation, false);
+    if (!OidIsValid(index_oid))
+        return "pg_prism requires a primary key";
+
+    index_tuple = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(index_oid));
+    if (!HeapTupleIsValid(index_tuple))
+        elog(ERROR, "cache lookup failed for index %u", index_oid);
+    index = (Form_pg_index) GETSTRUCT(index_tuple);
+    if (index->indisvalid && index->indimmediate &&
+        index->indnkeyatts > 0 && index->indnkeyatts <= INDEX_MAX_KEYS)
+    {
+        key_count = index->indnkeyatts;
+        memcpy(keys, index->indkey.values, key_count * sizeof(*keys));
+    }
+    ReleaseSysCache(index_tuple);
+    if (!key_count)
+        return "pg_prism requires a valid non-deferrable primary key";
+    schema = palloc0(PrismSchemaSize(desc->natts));
+    schema->key_count = key_count;
+    error = describe_columns(desc, keys, schema);
+    if (error)
+        pfree(schema);
+    else
+        *result = schema;
+    return error;
 }
 
 const char *
 prism_source_error(Relation relation)
 {
-    PrismSchema schema;
+    PrismSchema *schema;
+    const char *error = prism_describe_source(relation, &schema);
 
-    return prism_describe_source(relation, &schema);
+    if (schema)
+        pfree(schema);
+    return error;
 }
 
 uint64
 prism_schema_hash(const PrismSchema *schema)
 {
-    return hash_bytes_extended((const unsigned char *) schema, sizeof(*schema), 0);
+    /* Preserve fingerprints stored in the existing durable mirror manifests. */
+    enum { LEGACY_COLUMNS = 64 };
+    struct
+    {
+        int count;
+        int key_count;
+        int key_indexes[LEGACY_COLUMNS];
+        bool sum_amount;
+        PrismColumn columns[LEGACY_COLUMNS];
+    } legacy;
+
+    if (schema->count > LEGACY_COLUMNS || schema->key_count > LEGACY_COLUMNS)
+        return hash_bytes_extended((const unsigned char *) schema, PrismSchemaSize(schema->count), 0);
+
+    memset(&legacy, 0, sizeof(legacy));
+    legacy.count = schema->count;
+    legacy.key_count = schema->key_count;
+    memcpy(legacy.key_indexes, schema->key_indexes, schema->key_count * sizeof(*schema->key_indexes));
+    legacy.sum_amount = schema->sum_amount;
+    memcpy(legacy.columns, schema->columns, schema->count * sizeof(*schema->columns));
+    return hash_bytes_extended((const unsigned char *) &legacy, sizeof(legacy), 0);
 }
 
 void
@@ -1521,7 +1587,7 @@ make_reader_sql(Oid oid, bool aggregate, bool choose_single)
     PrismSource source;
     PrismStatus status;
     Relation relation;
-    PrismSchema schema;
+    PrismSchema *schema;
     bool valid;
     char *query;
     char *sql;
@@ -1539,7 +1605,7 @@ make_reader_sql(Oid oid, bool aggregate, bool choose_single)
     relation = try_table_open(oid, AccessShareLock);
     valid = relation && RelFileLocatorEquals(source.locator, relation->rd_locator) &&
         prism_describe_source(relation, &schema) == NULL &&
-        source.schema_hash == prism_schema_hash(&schema);
+        source.schema_hash == prism_schema_hash(schema);
     if (relation)
         table_close(relation, NoLock);
     if (!valid)
@@ -1555,10 +1621,11 @@ make_reader_sql(Oid oid, bool aggregate, bool choose_single)
 
         initStringInfo(&scan);
         appendStringInfo(&scan, "SELECT * FROM prism_mirror.r_%u ORDER BY ", oid);
-        for (int i = 0; i < schema.key_count; i++)
-            appendStringInfo(&scan, "%s%d", i ? ", " : "", schema.key_indexes[i] + 1);
+        for (int i = 0; i < schema->key_count; i++)
+            appendStringInfo(&scan, "%s%d", i ? ", " : "", schema->key_indexes[i] + 1);
         query = scan.data;
     }
+    pfree(schema);
     sql = psprintf("SELECT * FROM quack_query('quack:127.0.0.1:%d', '%s', token='%s')",
                    status.credentials.port, query, status.credentials.token);
     return cstring_to_text(sql);

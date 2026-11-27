@@ -459,19 +459,22 @@ load_sources(int *count, bool *has_registrations)
         Oid oid = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &is_null));
         int64 revision = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 2, &is_null));
         Relation relation = try_table_open(oid, AccessShareLock);
-        PrismSchema definition;
+        PrismSchema *definition;
 
         if (!relation)
             continue;
         if (prism_describe_source(relation, &definition) == NULL)
+        {
             set[(*count)++] = (PrismSource) {
                 .oid = oid,
                 .locator = relation->rd_locator,
-                .schema_hash = prism_schema_hash(&definition),
+                .schema_hash = prism_schema_hash(definition),
                 .schema_revision = revision,
-                .sum_amount = definition.sum_amount,
+                .sum_amount = definition->sum_amount,
                 .snapshot_rows_estimate = relation->rd_rel->reltuples,
             };
+            pfree(definition);
+        }
         table_close(relation, NoLock);
     }
     SPI_finish();
@@ -764,12 +767,12 @@ copy_heap(Relation relation, const PrismSchema *schema, PrismSource *source)
     TupleTableSlot *slot = table_slot_create(relation, NULL);
     MemoryContext row_context = AllocSetContextCreate(CurrentMemoryContext, "pg_prism snapshot row", ALLOCSET_DEFAULT_SIZES);
     char *table = psprintf("r_%u", source->oid);
+    PrismCell *cells = palloc_array(PrismCell, schema->count);
+    PrismRow row = {.cells = cells};
 
     open_appender("prism_mirror", table);
     while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
     {
-        PrismCell cells[PRISM_MAX_COLUMNS];
-        PrismRow row = {.cells = cells};
         MemoryContext old_context = MemoryContextSwitchTo(row_context);
 
         for (int i = 0; i < schema->count; i++)
@@ -796,6 +799,7 @@ copy_heap(Relation relation, const PrismSchema *schema, PrismSource *source)
         CHECK_FOR_INTERRUPTS();
     }
     finish_appender();
+    pfree(cells);
     pfree(table);
     MemoryContextDelete(row_context);
     ExecDropSingleTupleTableSlot(slot);
@@ -839,12 +843,23 @@ drop_mirror_table(Oid oid)
     pfree(sql);
 }
 
+static PrismSchema *
+describe_locked_source(Relation relation)
+{
+    MemoryContext previous = MemoryContextSwitchTo(TopMemoryContext);
+    PrismSchema *schema;
+    const char *error = prism_describe_source(relation, &schema);
+
+    MemoryContextSwitchTo(previous);
+    if (error)
+        elog(ERROR, "pg_prism source changed while its table was locked");
+    return schema;
+}
+
 static void
 create_and_copy(PrismSource *source, PrismTable *table, Relation relation)
 {
-    table->schema = MemoryContextAlloc(TopMemoryContext, sizeof(*table->schema));
-    if (prism_describe_source(relation, table->schema))
-        elog(ERROR, "pg_prism source changed while its table was locked");
+    table->schema = describe_locked_source(relation);
     create_duck_table(source->oid, table->schema, false);
     create_duck_table(source->oid, table->schema, true);
     copy_heap(relation, table->schema, source);
@@ -1261,7 +1276,7 @@ static bool
 alter_one(PrismSource *source, PrismTable *table, const PrismSource *live)
 {
     Relation relation;
-    PrismSchema definition;
+    PrismSchema *definition;
     bool added = false;
     bool ok;
 
@@ -1280,9 +1295,11 @@ alter_one(PrismSource *source, PrismTable *table, const PrismSource *live)
 
     relation = table_open(live->oid, NoLock);
     ok = prism_describe_source(relation, &definition) == NULL &&
-        apply_schema_alter(live->oid, table->schema, &definition, RelationGetDescr(relation), &added);
+        apply_schema_alter(live->oid, table->schema, definition, RelationGetDescr(relation), &added);
     if (ok)
     {
+        Size size = PrismSchemaSize(definition->count);
+
         if (added)
         {
             MemoryContext previous = MemoryContextSwitchTo(TopMemoryContext);
@@ -1291,7 +1308,8 @@ alter_one(PrismSource *source, PrismTable *table, const PrismSource *live)
             MemoryContextSwitchTo(previous);
             table->old_last_attnum = table->schema->columns[table->schema->count - 1].attnum;
         }
-        *table->schema = definition;
+        table->schema = repalloc(table->schema, size);
+        memcpy(table->schema, definition, size);
         create_duck_table(live->oid, table->schema, true);
         source->schema_hash = live->schema_hash;
         source->schema_revision = live->schema_revision;
@@ -1300,6 +1318,8 @@ alter_one(PrismSource *source, PrismTable *table, const PrismSource *live)
         table->copy_fence = schema_fence();
         elog(DEBUG1, "pg_prism altered mirror %u in place", live->oid);
     }
+    if (definition)
+        pfree(definition);
     table_close(relation, NoLock);
     return ok;
 }
@@ -1730,9 +1750,7 @@ initialize_mirrors(void)
         {
             Relation relation = table_open(sources[i].oid, NoLock);
 
-            tables[i].schema = MemoryContextAlloc(TopMemoryContext, sizeof(*tables[i].schema));
-            if (prism_describe_source(relation, tables[i].schema))
-                elog(ERROR, "pg_prism source changed while its table was locked");
+            tables[i].schema = describe_locked_source(relation);
             table_close(relation, NoLock);
             create_duck_table(sources[i].oid, tables[i].schema, true);
             sources[i].snapshot_complete = true;

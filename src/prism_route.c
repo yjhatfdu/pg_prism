@@ -474,7 +474,7 @@ static bool
 source_supported(PrismQuery *route, RangeTblEntry *rte)
 {
     Relation relation;
-    PrismSchema schema;
+    PrismSchema *schema;
     bool supported;
 
     if (rte->tablesample)
@@ -490,7 +490,8 @@ source_supported(PrismQuery *route, RangeTblEntry *rte)
             return false;
         route->mirror_oids = lappend_oid(route->mirror_oids, rte->relid);
         route->sources = lappend(route->sources, list_make2(makeInteger((int) rte->relid),
-            makeString(psprintf(UINT64_FORMAT, prism_schema_hash(&schema)))));
+            makeString(psprintf(UINT64_FORMAT, prism_schema_hash(schema)))));
+        pfree(schema);
     }
 
     /* Keep qualifiers in the converted SQL after changing the relation name.

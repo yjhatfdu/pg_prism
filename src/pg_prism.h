@@ -9,7 +9,6 @@
 
 #define PRISM_TOKEN_SIZE 65
 #define PRISM_SIGNING_KEY_SIZE 32
-#define PRISM_MAX_COLUMNS 64
 #define PRISM_AGGREGATE_SQL "SELECT count(*) AS row_count, sum(amount)::VARCHAR AS total_amount FROM prism_mirror.r_%u"
 #define PRISM_COUNT_SQL "SELECT count(*) AS row_count FROM prism_mirror.r_%u"
 
@@ -27,10 +26,12 @@ typedef struct PrismSchema
 {
     int count;
     int key_count;
-    int key_indexes[PRISM_MAX_COLUMNS];
+    int key_indexes[INDEX_MAX_KEYS];
     bool sum_amount;
-    PrismColumn columns[PRISM_MAX_COLUMNS];
+    PrismColumn columns[FLEXIBLE_ARRAY_MEMBER];
 } PrismSchema;
+
+#define PrismSchemaSize(ncolumns) (offsetof(PrismSchema, columns) + (ncolumns) * sizeof(PrismColumn))
 
 typedef struct PrismSource
 {
@@ -88,7 +89,7 @@ extern int prism_max_slot_wal_keep_size_mb;
 
 extern void prism_validate_source(Relation relation);
 extern const char *prism_source_error(Relation relation);
-extern const char *prism_describe_source(Relation relation, PrismSchema *schema);
+extern const char *prism_describe_source(Relation relation, PrismSchema **result);
 extern uint64 prism_schema_hash(const PrismSchema *schema);
 extern int prism_source_position(const PrismSource *sources, int count, Oid oid);
 extern void prism_publish(PrismPhase phase, const PrismSource *sources, int count,
