@@ -1,6 +1,6 @@
 EXTENSION = pg_prism
 MODULE_big = pg_prism
-OBJS = src/pg_prism.o src/prism_worker.o src/prism_route.o src/prism_explain.o src/prism_storage.o
+OBJS = src/pg_prism.o src/prism_worker.o src/prism_route.o src/prism_explain.o src/prism_storage.o src/prism_numeric.o
 DATA = sql/pg_prism--0.1.0.sql sql/pg_prism--0.1.0--0.1.1.sql \
        sql/pg_prism--0.1.1--0.1.2.sql sql/pg_prism--0.1.2--0.1.3.sql \
        sql/pg_prism--0.1.3--0.1.4.sql sql/pg_prism--0.1.4--0.1.5.sql \
@@ -23,6 +23,7 @@ include $(PGXS)
 
 $(OBJS): src/pg_prism.h
 src/prism_route.o src/prism_explain.o: src/prism_explain.h
+src/prism_numeric.o src/prism_worker.o: src/prism_numeric.h
 
 # Match the DuckDB version used by the pg_duckdb adapter. An explicit source
 # directory lets package builders supply the signed files without downloads.

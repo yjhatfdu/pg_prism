@@ -28,6 +28,7 @@
 #include "utils/datum.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
+#include "utils/numeric.h"
 #include "utils/memutils.h"
 #include "utils/pg_locale.h"
 #include "utils/pg_lsn.h"
@@ -48,6 +49,8 @@ typedef struct PrismQuery
     List *sources;
     List *mirror_oids;
     List *names;
+    List *numeric_outputs;
+    List *numeric_averages;
     bool has_parameters;
 } PrismQuery;
 
@@ -61,7 +64,7 @@ typedef struct PrismBindings
 typedef struct PgDuckdbPrismExecutor
 {
     bool (*allowed)(void);
-    char *(*deparse)(Query *, List *);
+    char *(*deparse)(Query *, List *, List *);
     void *(*start)(CustomScanState *, const char *);
     bool (*fetch)(void *, TupleTableSlot **);
     void (*finish)(void *);
@@ -133,7 +136,8 @@ static bool
 value_type(Oid type)
 {
     return integer_type(type) || text_type(type) || type == BOOLOID ||
-        type == NUMERICOID || type == UUIDOID;
+        type == NUMERICOID || type == UUIDOID || type == DATEOID ||
+        type == TIMESTAMPOID || type == TIMESTAMPTZOID;
 }
 
 static bool
@@ -173,39 +177,68 @@ sort_groups_supported(List *clauses, List *targetlist, bool order)
 }
 
 static bool
+comparison_supported(Oid operator, Oid left, Oid right, Oid collation)
+{
+    const char *name;
+
+    if (operator >= FirstGenbkiObjectId)
+        return false;
+    name = get_opname(operator);
+    if (!name)
+        return false;
+    if (strcmp(name, "=") == 0 || strcmp(name, "<>") == 0)
+        return (text_type(left) && text_type(right) && compatible_collation(collation, false)) ||
+            (integer_type(left) && integer_type(right)) ||
+            (left == right && value_type(left) && !text_type(left));
+    if (strcmp(name, "<") != 0 && strcmp(name, "<=") != 0 &&
+        strcmp(name, ">") != 0 && strcmp(name, ">=") != 0)
+        return false;
+    if (text_type(left) && text_type(right))
+        return compatible_collation(collation, true);
+    return (integer_type(left) && integer_type(right)) ||
+        (left == right && (left == NUMERICOID || left == DATEOID ||
+                           left == TIMESTAMPOID || left == TIMESTAMPTZOID));
+}
+
+static bool
+comparison_expression_supported(OpExpr *expression)
+{
+    return list_length(expression->args) == 2 &&
+        comparison_supported(expression->opno, exprType(linitial(expression->args)),
+                             exprType(lsecond(expression->args)), expression->inputcollid);
+}
+
+static bool
 operator_supported(OpExpr *op)
 {
+    Oid function;
     Oid left;
     Oid right;
     const char *name;
 
-    /* Only catalog operators shipped with PostgreSQL. Extension operators
-     * can reuse names such as + without having the same semantics. */
+    /* A user-defined operator can reuse the name of a built-in operator. */
     if (op->opno >= FirstGenbkiObjectId || list_length(op->args) != 2)
         return false;
+    function = get_opcode(op->opno);
     left = exprType(linitial(op->args));
     right = exprType(lsecond(op->args));
-    name = get_opname(op->opno);
-    if (!name)
-        return false;
-    if (integer_type(left) && integer_type(right))
+    if (op->opresulttype == BOOLOID)
     {
-        if (integer_type(op->opresulttype))
-            return strcmp(name, "+") == 0 || strcmp(name, "-") == 0 || strcmp(name, "*") == 0;
-        return op->opresulttype == BOOLOID &&
-            (strcmp(name, "=") == 0 || strcmp(name, "<>") == 0 ||
-             strcmp(name, "<") == 0 || strcmp(name, "<=") == 0 ||
-             strcmp(name, ">") == 0 || strcmp(name, ">=") == 0);
+        if (function == F_TEXTLIKE || function == F_TEXTNLIKE)
+            return compatible_collation(op->inputcollid, false);
+        return comparison_expression_supported(op);
     }
-    return op->opresulttype == BOOLOID &&
-        (strcmp(name, "=") == 0 || strcmp(name, "<>") == 0) &&
-        ((left == BOOLOID && right == BOOLOID) ||
-         (left == UUIDOID && right == UUIDOID) ||
-         (text_type(left) && text_type(right) && compatible_collation(op->inputcollid, false)));
+    if (function == F_NUMERIC_ADD || function == F_NUMERIC_SUB || function == F_NUMERIC_MUL ||
+        function == F_TEXTCAT)
+        return true;
+    if (!integer_type(left) || !integer_type(right) || !integer_type(op->opresulttype))
+        return false;
+    name = get_opname(op->opno);
+    return name && (strcmp(name, "+") == 0 || strcmp(name, "-") == 0 || strcmp(name, "*") == 0);
 }
 
 static bool
-aggregate_supported(Oid function)
+aggregate_supported(Oid function, Oid collation)
 {
     switch (function)
     {
@@ -220,16 +253,30 @@ aggregate_supported(Oid function)
         case F_MAX_INT8:
         case F_MAX_INT4:
         case F_MAX_INT2:
+        case F_SUM_NUMERIC:
+        case F_MIN_NUMERIC:
+        case F_MAX_NUMERIC:
+        case F_MIN_DATE:
+        case F_MAX_DATE:
+        case F_MIN_TIMESTAMP:
+        case F_MAX_TIMESTAMP:
+        case F_MIN_TIMESTAMPTZ:
+        case F_MAX_TIMESTAMPTZ:
+        case F_BOOL_AND:
+        case F_BOOL_OR:
             return true;
+        case F_MIN_TEXT:
+        case F_MAX_TEXT:
+            return compatible_collation(collation, true);
         default:
             return false;
     }
 }
 
 static bool
-scalar_function_supported(Oid function)
+scalar_function_supported(FuncExpr *function)
 {
-    switch (function)
+    switch (function->funcid)
     {
         case F_INT8_INT4:
         case F_INT8_INT2:
@@ -237,9 +284,150 @@ scalar_function_supported(Oid function)
         case F_INT4_INT2:
         case F_INT2_INT8:
         case F_INT2_INT4:
+        case F_NUMERIC_INT2:
+        case F_NUMERIC_INT4:
+        case F_NUMERIC_INT8:
             return true;
+        case F_EXTRACT_TEXT_DATE:
+        {
+            Node *field = linitial(function->args);
+
+            return IsA(field, Const) && !castNode(Const, field)->constisnull &&
+                pg_strcasecmp(TextDatumGetCString(castNode(Const, field)->constvalue), "year") == 0;
+        }
+        case F_SUBSTRING_TEXT_INT4:
+        case F_SUBSTRING_TEXT_INT4_INT4:
+        case F_SUBSTR_TEXT_INT4:
+        case F_SUBSTR_TEXT_INT4_INT4:
+        {
+            Node *start = lsecond(function->args);
+            Node *length = list_length(function->args) == 3 ? lthird(function->args) : NULL;
+
+            /* DuckDB interprets a negative position relative to the end. */
+            return IsA(start, Const) && !castNode(Const, start)->constisnull &&
+                DatumGetInt32(castNode(Const, start)->constvalue) >= 1 &&
+                (!length || (IsA(length, Const) && !castNode(Const, length)->constisnull &&
+                              DatumGetInt32(castNode(Const, length)->constvalue) >= 0));
+        }
         default:
             return false;
+    }
+}
+
+static bool
+constant_supported(Const *constant)
+{
+    Numeric value;
+    char *literal;
+    size_t digits;
+
+    if (!value_type(constant->consttype))
+        return false;
+    if (constant->consttype != NUMERICOID || constant->constisnull)
+        return true;
+    value = DatumGetNumeric(constant->constvalue);
+    if (numeric_is_nan(value) || numeric_is_inf(value))
+        return false;
+    literal = DatumGetCString(DirectFunctionCall1(numeric_out, NumericGetDatum(value)));
+    digits = strspn(literal + (*literal == '-'), "0123456789.");
+    if (strchr(literal, '.'))
+        digits -= 1 + (literal[*literal == '-'] == '0');
+    pfree(literal);
+    return digits <= 38;
+}
+
+static bool
+array_coercion_supported(ArrayCoerceExpr *cast)
+{
+    return exprType((Node *) cast->arg) == VARCHARARRAYOID && cast->resulttype == TEXTARRAYOID &&
+        IsA(cast->elemexpr, RelabelType) &&
+        IsA(castNode(RelabelType, cast->elemexpr)->arg, CaseTestExpr);
+}
+
+static bool
+array_comparison_supported(ScalarArrayOpExpr *expression)
+{
+    Node *value = linitial(expression->args);
+    Node *array = lsecond(expression->args);
+    Oid element = get_element_type(exprType(array));
+
+    if (IsA(array, ArrayCoerceExpr) && array_coercion_supported(castNode(ArrayCoerceExpr, array)))
+        array = (Node *) castNode(ArrayCoerceExpr, array)->arg;
+
+    return IsA(array, ArrayExpr) && !castNode(ArrayExpr, array)->multidims &&
+        comparison_supported(expression->opno, exprType(value), element, expression->inputcollid);
+}
+
+static bool
+numeric_output(Node *expression)
+{
+    if (IsA(expression, OpExpr))
+        return get_opcode(castNode(OpExpr, expression)->opno) == F_NUMERIC_DIV;
+    if (IsA(expression, Aggref))
+    {
+        Oid function = castNode(Aggref, expression)->aggfnoid;
+
+        return function == F_AVG_NUMERIC || function == F_AVG_INT2 ||
+            function == F_AVG_INT4 || function == F_AVG_INT8;
+    }
+    return false;
+}
+
+static void
+allow_numeric_averages(Node *node, PrismQuery *route)
+{
+    check_stack_depth();
+    if (IsA(node, Aggref))
+    {
+        Aggref *agg = castNode(Aggref, node);
+
+        if (agg->aggfnoid == F_AVG_NUMERIC && list_length(agg->args) == 1)
+        {
+            Expr *arg = linitial_node(TargetEntry, agg->args)->expr;
+
+            /* A fixed input scale makes DuckDB SUM's scale match PG's. */
+            if (IsA(arg, Var) && castNode(Var, arg)->vartypmod >= VARHDRSZ)
+                route->numeric_averages = lappend(route->numeric_averages, agg);
+        }
+    }
+    else if (IsA(node, OpExpr))
+    {
+        OpExpr *op = castNode(OpExpr, node);
+        Oid function = get_opcode(op->opno);
+
+        if (function == F_NUMERIC_ADD || function == F_NUMERIC_SUB || function == F_NUMERIC_MUL)
+            foreach_ptr(Node, arg, op->args)
+                allow_numeric_averages(arg, route);
+    }
+    else if (IsA(node, SubLink))
+    {
+        SubLink *link = castNode(SubLink, node);
+
+        if (link->subLinkType == EXPR_SUBLINK && IsA(link->subselect, Query))
+            foreach_node(TargetEntry, entry, castNode(Query, link->subselect)->targetList)
+                if (!entry->resjunk && !entry->ressortgroupref)
+                    allow_numeric_averages((Node *) entry->expr, route);
+    }
+}
+
+static void
+allow_comparison_averages(OpExpr *op, PrismQuery *route)
+{
+    switch (get_opcode(op->opno))
+    {
+        case F_NUMERIC_EQ:
+        case F_NUMERIC_NE:
+        case F_NUMERIC_LT:
+        case F_NUMERIC_LE:
+        case F_NUMERIC_GT:
+        case F_NUMERIC_GE:
+            /* A DuckDB DECIMAL can carry the exact value but uses a fixed
+             * display scale. Keep it inside the numeric comparison. */
+            foreach_ptr(Node, arg, op->args)
+                allow_numeric_averages(arg, route);
+            break;
+        default:
+            break;
     }
 }
 
@@ -326,9 +514,9 @@ route_unsupported(Node *node, PrismQuery *route)
             ListCell *lc;
 
             if (query->commandType != CMD_SELECT || query->querySource != QSRC_ORIGINAL ||
-                query->hasModifyingCTE || query->hasRecursive || query->hasSubLinks ||
+                query->hasModifyingCTE || query->hasRecursive ||
                 query->hasTargetSRFs || query->hasRowSecurity || query->rowMarks ||
-                query->groupingSets || query->hasDistinctOn || query->setOperations ||
+                query->groupingSets || query->hasDistinctOn ||
                 query->limitOption == LIMIT_OPTION_WITH_TIES ||
                 !sort_groups_supported(query->groupClause, query->targetList, false) ||
                 !sort_groups_supported(query->sortClause, query->targetList, true) ||
@@ -368,6 +556,7 @@ route_unsupported(Node *node, PrismQuery *route)
                 case RTE_GROUP:
                 case RTE_JOIN:
                 case RTE_RESULT:
+                case RTE_VALUES:
                     return false;
                 default:
                     return true;
@@ -381,6 +570,18 @@ route_unsupported(Node *node, PrismQuery *route)
                 return true;
             break;
         }
+        case T_SetOperationStmt:
+        {
+            SetOperationStmt *operation = castNode(SetOperationStmt, node);
+            ListCell *type;
+            ListCell *collation;
+
+            forboth(type, operation->colTypes, collation, operation->colCollations)
+                if (!value_type(lfirst_oid(type)) ||
+                    (text_type(lfirst_oid(type)) && !compatible_collation(lfirst_oid(collation), false)))
+                    return true;
+            break;
+        }
         case T_TargetEntry:
             if (!value_type(exprType((Node *) castNode(TargetEntry, node)->expr)))
                 return true;
@@ -388,31 +589,55 @@ route_unsupported(Node *node, PrismQuery *route)
         case T_Var:
             return castNode(Var, node)->varattno <= 0 || !value_type(exprType(node));
         case T_Const:
-            /* A numeric literal can exceed DuckDB's exact decimal range. */
-            return !value_type(exprType(node)) || exprType(node) == NUMERICOID;
+            return !constant_supported(castNode(Const, node));
         case T_Param:
         {
             Param *parameter = castNode(Param, node);
 
+            if (parameter->paramkind == PARAM_SUBLINK)
+                return !value_type(parameter->paramtype);
             route->has_parameters = true;
-            return parameter->paramkind != PARAM_EXTERN ||
-                !value_type(parameter->paramtype) || parameter->paramtype == NUMERICOID;
+            return parameter->paramkind != PARAM_EXTERN || !value_type(parameter->paramtype);
         }
         case T_SortGroupClause:
             return false; /* Checked against its owning target list. */
         case T_OpExpr:
-            if (!operator_supported(castNode(OpExpr, node)))
+            if (!operator_supported(castNode(OpExpr, node)) && !list_member_ptr(route->numeric_outputs, node))
+                return true;
+            allow_comparison_averages(castNode(OpExpr, node), route);
+            break;
+        case T_DistinctExpr:
+        case T_NullIfExpr:
+            if (!comparison_expression_supported((OpExpr *) node))
                 return true;
             break;
+        case T_ScalarArrayOpExpr:
+            if (!array_comparison_supported(castNode(ScalarArrayOpExpr, node)))
+                return true;
+            break;
+        case T_ArrayCoerceExpr:
+            if (!array_coercion_supported(castNode(ArrayCoerceExpr, node)))
+                return true;
+            break;
+        case T_SubLink:
+        {
+            SubLinkType type = castNode(SubLink, node)->subLinkType;
+
+            if (type != EXISTS_SUBLINK && type != EXPR_SUBLINK && type != ANY_SUBLINK && type != ALL_SUBLINK)
+                return true;
+            break;
+        }
         case T_FuncExpr:
-            if (!scalar_function_supported(castNode(FuncExpr, node)->funcid))
+            if (!scalar_function_supported(castNode(FuncExpr, node)))
                 return true;
             break;
         case T_Aggref:
         {
             Aggref *agg = castNode(Aggref, node);
 
-            if (!aggregate_supported(agg->aggfnoid) || agg->aggorder || agg->aggdirectargs ||
+            if ((!aggregate_supported(agg->aggfnoid, agg->inputcollid) &&
+                 !list_member_ptr(route->numeric_outputs, node) &&
+                 !list_member_ptr(route->numeric_averages, node)) || agg->aggorder || agg->aggdirectargs ||
                 !sort_groups_supported(agg->aggdistinct, agg->args, false))
                 return true;
             break;
@@ -421,7 +646,7 @@ route_unsupported(Node *node, PrismQuery *route)
         {
             WindowFunc *window = castNode(WindowFunc, node);
 
-            if (window->winagg ? !aggregate_supported(window->winfnoid) :
+            if (window->winagg ? !aggregate_supported(window->winfnoid, window->inputcollid) :
                 (window->winfnoid != F_ROW_NUMBER && window->winfnoid != F_RANK_ &&
                  window->winfnoid != F_DENSE_RANK_))
                 return true;
@@ -439,12 +664,26 @@ route_unsupported(Node *node, PrismQuery *route)
             if (castNode(NullTest, node)->argisrow)
                 return true;
             break;
+        case T_MinMaxExpr:
+        {
+            MinMaxExpr *expr = castNode(MinMaxExpr, node);
+
+            if (!value_type(expr->minmaxtype) ||
+                (text_type(expr->minmaxtype) && !compatible_collation(expr->inputcollid, true)))
+                return true;
+            break;
+        }
         case T_List:
         case T_FromExpr:
         case T_RangeTblRef:
         case T_JoinExpr:
         case T_BoolExpr:
         case T_BooleanTest:
+        case T_ArrayExpr:
+        case T_CaseExpr:
+        case T_CaseWhen:
+        case T_CaseTestExpr:
+        case T_CoalesceExpr:
             break;
         default:
             return true;
@@ -525,7 +764,10 @@ bind_parameter(Node *node, PrismBindings *bindings)
         int16 length;
         bool by_value;
         Datum value = (Datum) 0;
+        Const *constant;
 
+        if (parameter->paramkind == PARAM_SUBLINK)
+            return copyObject(node);
         if (params && parameter->paramid > 0 && parameter->paramid <= params->numParams)
             bound = params->paramFetch ? params->paramFetch(params, parameter->paramid, false, &workspace) :
                 &params->params[parameter->paramid - 1];
@@ -537,8 +779,11 @@ bind_parameter(Node *node, PrismBindings *bindings)
         get_typlenbyval(bound->ptype, &length, &by_value);
         if (!bound->isnull)
             value = datumCopy(bound->value, by_value, length);
-        return (Node *) makeConst(bound->ptype, parameter->paramtypmod, parameter->paramcollid,
-                                  length, value, bound->isnull, by_value);
+        constant = makeConst(bound->ptype, parameter->paramtypmod, parameter->paramcollid,
+                             length, value, bound->isnull, by_value);
+        if (!constant_supported(constant))
+            bindings->complete = false;
+        return (Node *) constant;
     }
     return expression_tree_mutator(node, bind_parameter, bindings);
 }
@@ -631,6 +876,7 @@ plan_route(Query *parse, const char *query_string, int cursor_options,
     const char *reason = NULL;
     List *output = NIL;
     List *scan_tlist = NIL;
+    List *numeric_targets = NIL;
     ListCell *lc;
     int max_node_id;
 
@@ -645,13 +891,20 @@ plan_route(Query *parse, const char *query_string, int cursor_options,
     candidate = AllocSetContextCreate(CurrentMemoryContext, "pg_prism query candidate", ALLOCSET_SMALL_SIZES);
     previous = MemoryContextSwitchTo(candidate);
     remote_query = copyObject(parse);
+    /* PG finishes projected averages/division with the original result scale. */
+    foreach_node(TargetEntry, entry, remote_query->targetList)
+        if (!entry->resjunk && !entry->ressortgroupref && numeric_output((Node *) entry->expr))
+        {
+            route.numeric_outputs = lappend(route.numeric_outputs, entry->expr);
+            numeric_targets = lappend_int(numeric_targets, entry->resno);
+        }
     if (route_unsupported((Node *) remote_query, &route) || !route.sources)
         reason = "the statement is not eligible for mirror execution";
     else if (!prism_sources_known(route.sources))
         reason = "a source has no available mirror registration";
     else if (!api->allowed())
         reason = "this role cannot execute through pg_duckdb";
-    else if (!route.has_parameters && (sql = api->deparse(remote_query, route.mirror_oids)) == NULL)
+    else if (!route.has_parameters && (sql = api->deparse(remote_query, route.mirror_oids, numeric_targets)) == NULL)
         reason = "the statement could not be translated for DuckDB";
     if (reason)
     {
@@ -673,9 +926,9 @@ plan_route(Query *parse, const char *query_string, int cursor_options,
 
     scan = makeNode(CustomScan);
     scan->methods = &route_methods;
-    scan->custom_private = copyObject(list_make3(
+    scan->custom_private = copyObject(list_make4(
         route.has_parameters ? (Node *) remote_query : (Node *) makeString(sql + strspn(sql, " \t\r\n\f")),
-        route.sources, route.mirror_oids));
+        route.sources, route.mirror_oids, numeric_targets));
     scan->custom_scan_tlist = scan_tlist;
     scan->scan.plan.lefttree = plan->planTree;
     scan->scan.plan.targetlist = output;
@@ -823,7 +1076,8 @@ route_sql(PrismRouteScan *state, CustomScanState *node)
         PrismBindings bindings = {.params = node->ss.ps.state->es_param_list_info, .complete = true};
         Query *bound = castNode(Query, bind_parameter(statement, &bindings));
 
-        sql = bindings.complete ? state->api->deparse(bound, lthird(scan->custom_private)) : NULL;
+        sql = bindings.complete ?
+            state->api->deparse(bound, lthird(scan->custom_private), lfourth(scan->custom_private)) : NULL;
         return sql ? sql + strspn(sql, " \t\r\n\f") : NULL;
     }
 }
@@ -928,7 +1182,9 @@ begin_route(CustomScanState *node, EState *estate, int eflags)
     CustomScan *scan = castNode(CustomScan, node->ss.ps.plan);
     PrismReadCredentials credentials;
 
-    state->profile_remote = profile_route && estate->es_plannedstmt->planTree == &scan->scan.plan;
+    /* A profile-only request discards the operands needed by PG finalization. */
+    state->profile_remote = profile_route && estate->es_plannedstmt->planTree == &scan->scan.plan &&
+        !lfourth(scan->custom_private);
     state->api = *executor_rendezvous;
     state->heap = ExecInitNode(outerPlan(&scan->scan.plan), estate, eflags);
     outerPlanState(&node->ss.ps) = state->heap;
@@ -1071,6 +1327,8 @@ explain_route(CustomScanState *node, List *ancestors, ExplainState *es)
         ExplainPropertyText("Mirror SQL", strVal(statement), es);
     if (!state->mirror)
         return;
+    if (lfourth(scan->custom_private))
+        ExplainPropertyBool("PostgreSQL Numeric Finalization", true, es);
 
     if (!state->duckdb_plan)
     {
@@ -1217,7 +1475,7 @@ prism_route_init(void)
                              NULL, &prism_require_mirror, false, PGC_USERSET, 0, NULL, assign_required, NULL);
     DefineCustomStringVariable("prism.min_lsn", "Minimum WAL position for mirror execution.",
                                NULL, &prism_min_lsn_setting, "", PGC_USERSET, 0, check_min_lsn, assign_min_lsn, NULL);
-    executor_rendezvous = find_rendezvous_variable("pg_duckdb.prism_executor_v2");
+    executor_rendezvous = find_rendezvous_variable("pg_duckdb.prism_executor_v5");
     RegisterCustomScanMethods(&route_methods);
     previous_planner = planner_hook;
     planner_hook = plan_route;

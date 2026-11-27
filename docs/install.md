@@ -101,6 +101,8 @@ Set `duckdb.postgres_role = 'prism_analytics'` in the PostgreSQL configuration. 
 
 Stop PostgreSQL to install the updated pg_prism binary, matching pg_duckdb adapter, and bundled extensions. Update physical replicas as well. To move from fixed mode to SQL activation, remove `prism.database` and `prism.databases` during this deployment. Keep the existing `prism.directory` on each node to reuse compatible mirror files and slots.
 
+Rebuild pg_duckdb with the current adapter patch when upgrading to the extended expression routing. The matching adapter is needed for exact numeric casts and result conversion.
+
 After starting PostgreSQL with the updated binaries, run the extension upgrade in each writable database that has an older version.
 
 ```sql

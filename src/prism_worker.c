@@ -44,6 +44,7 @@
 
 #include "duckdb.h"
 #include "pg_prism.h"
+#include "prism_numeric.h"
 
 #define PRISM_BATCH_RECORDS 4096
 #define PRISM_MAX_PENDING_ROWS 1000000
@@ -342,6 +343,7 @@ open_mirror(void)
     }
     if (duckdb_connect(mirror_db, &mirror_writer) == DuckDBError)
         ereport(ERROR, (errmsg("could not connect pg_prism writer")));
+    prism_register_numeric_average(mirror_writer);
 }
 
 static void
@@ -720,11 +722,31 @@ create_duck_table(Oid oid, const PrismSchema *schema, bool staging)
     pfree(sql.data);
 }
 
+static char *
+duckdb_column_value(const PrismColumn *column, Datum value)
+{
+    char *literal = OidOutputFunctionCall(column->output, value);
+
+    if (column->type == DATEOID)
+    {
+        size_t length = strlen(literal);
+
+        if (length > 3 && strcmp(literal + length - 3, " BC") == 0)
+        {
+            char *date = psprintf("%.*s (BC)", (int) length - 3, literal);
+
+            pfree(literal);
+            return date;
+        }
+    }
+    return literal;
+}
+
 static Datum
 cell_value(const PrismColumn *column, Datum value, bool is_null)
 {
     return (!is_null && !by_value_column(column->type)) ?
-        CStringGetDatum(OidOutputFunctionCall(column->output, value)) : value;
+        CStringGetDatum(duckdb_column_value(column, value)) : value;
 }
 
 static bool
@@ -1196,7 +1218,7 @@ apply_schema_alter(Oid oid, const PrismSchema *old, const PrismSchema *new, Tupl
         {
             PrismCell missing;
             Datum value = getmissingattr(desc, after->attnum, &missing.is_null);
-            char *literal = missing.is_null ? NULL : OidOutputFunctionCall(after->output, value);
+            char *literal = missing.is_null ? NULL : duckdb_column_value(after, value);
 
             if (after->attnum <= old->columns[old->count - 1].attnum ||
                 (missing.is_null && after->not_null) ||

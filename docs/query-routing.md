@@ -16,7 +16,7 @@
 
 ### 驱动绑定参数
 
-用驱动的绑定参数 API 传值。SQL `PREPARE/EXECUTE`、驱动的扩展查询协议以及 PostgreSQL 的 generic/custom plan 都走同一路径。参数按当前每次执行的绑定值转换，适用类型为布尔、整数、`text`、`varchar` 和 UUID，并受表达式下推规则约束。
+用驱动的绑定参数 API 传值。SQL `PREPARE/EXECUTE`、驱动的扩展查询协议以及 PostgreSQL 的 generic/custom plan 都走同一路径。参数按每次执行的绑定值转换。已验证的类型包括布尔、整数、`numeric`、`text`、`varchar` 和 UUID。绑定值仍需符合表达式下推规则。
 
 ```sql
 SET prism.require_mirror = on;
@@ -35,7 +35,7 @@ EXPLAIN (VERBOSE) SELECT sum(amount) FROM orders WHERE id >= 10;
 EXPLAIN (ANALYZE, FORMAT JSON) SELECT sum(amount) FROM orders WHERE id >= 10;
 ```
 
-普通 `EXPLAIN` 只获取远端物理计划。`EXPLAIN ANALYZE` 通过一次远端执行获得算子实际行数和耗时，结果行留在 DuckDB，PG 不传输被丢弃的数据行。对于 DuckDB 在规划阶段已确定结果的查询，例如部分 `COUNT(*)`，Prism 会补取物理计划。启用 `SERIALIZE` 时，PG 会接收并序列化结果行，DuckDB 子树显示估算计划。这两种情况的补取都只规划 SQL。如果远端分析请求未返回可用的结果，Prism 会报告错误，避免重发可能已经执行的查询。 [DuckDB 执行剖析](https://duckdb.org/docs/2.0/dev/profiling)
+普通 `EXPLAIN` 只获取远端物理计划。`EXPLAIN ANALYZE` 通常通过一次远端执行获得算子实际行数和耗时，结果行留在 DuckDB。对于 DuckDB 在规划阶段已确定结果的查询，例如部分 `COUNT(*)`，Prism 会补取物理计划。启用 `SERIALIZE` 或涉及 PG 的 `numeric` 结果计算时，PG 会接收结果行并完成对应计算，DuckDB 子树显示估算计划。补取估算只规划 SQL。如果远端分析请求未返回可用的结果，Prism 会报告错误，避免重发可能已经执行的查询。 [DuckDB 执行剖析](https://duckdb.org/docs/2.0/dev/profiling)
 
 带参数的计划会省略 `Mirror SQL` 字段。算子详情中的过滤条件可能显示实际用于该计划的过滤值。已生成的镜像候选计划在回退时会显示 `Mirror fallback`。规划阶段已被排除的查询直接显示原生计划。 [执行计划回归](../test/explain.py)
 
@@ -57,9 +57,13 @@ EXPLAIN (ANALYZE, FORMAT JSON) SELECT sum(amount) FROM orders WHERE id >= 10;
 
 ## pg_duckdb 衔接
 
-Prism 遍历已绑定的 PostgreSQL 查询树，校验表达式与各层基础关系，把查询树副本交给上游 `pgduckdb_get_querydef()`。衔接补丁只在生成镜像 SQL 的这次调用中替换基础表名称，把通过校验的 OID 映射为 `prism_mirror.r_<oid>`。CTE、子查询和别名仍由上游转换器按查询作用域处理。PG 的原生计划保留原表和列的权限、依赖和回退路径。执行时，Prism 检查所有相关镜像的结构、文件标识、构建状态及 WAL 位置。
+Prism 遍历已绑定的 PostgreSQL 查询树，校验表达式与各层基础关系，把查询树副本交给上游 `pgduckdb_get_querydef()`。生成镜像 SQL 时，衔接补丁把通过校验的表 OID 映射为 `prism_mirror.r_<oid>`，并为精确数值字面量、整数转 `numeric`、日期年份提取和精确数值结果保留 PostgreSQL 语义。CTE、子查询和别名仍由上游转换器按查询作用域处理。PG 的原生计划保留原表和列的权限、依赖和回退路径。执行时，Prism 检查所有相关镜像的结构、文件标识、构建状态及 WAL 位置。
 
-衔接补丁还复用 `DuckDBManager` 的连接管理、`ExecuteQuery`、批次读取、取消处理和 DuckDB 值到 PG Datum 的转换。Prism 通过 Quack 将已签名的只读查询发往常驻 worker。数据扫描和计算在共享实例完成，PG backend 接收结果。计划和 `EXPLAIN` 不含 Quack 凭据。
+衔接补丁还复用 `DuckDBManager` 的连接管理、`ExecuteQuery`、批次读取、取消处理和 DuckDB 值到 PG Datum 的转换。Prism 通过 Quack 将已签名的只读查询发往常驻 worker。直接出现在最外层结果列、且不参与排序或去重的整型或 `numeric` 平均值由 DuckDB 计算精确的 `SUM` 和 `COUNT`，再由 PG backend 用原生 `numeric` 除法完成计算。相同位置的 `numeric / numeric` 也由 PG 完成除法。计划和 `EXPLAIN` 不含 Quack 凭据。 [PostgreSQL 聚合类型](https://www.postgresql.org/docs/19/functions-aggregate.html)
+
+用于小数比较的 `AVG(numeric)` 可在镜像端完成，包括 `HAVING` 和标量子查询中的平均值及其加减乘表达式。输入为已知精度和小数位数的 `numeric` 列。DuckDB 计算 `SUM(x)` 和非空的 `COUNT(x)`，再用插件注册的精确除法计算平均值。除法按 PG 19 的规则选择小数位数，恰好半值时向远离零的方向舍入。中间和超出 DuckDB 的 `DECIMAL(38,s)` 范围，或平均值无法精确存入 `DECIMAL(38,24)` 时，按镜像查询失败规则处理。 [镜像平均值实现](../src/prism_numeric.c)
+
+受支持的聚合可带 `FILTER (WHERE ...)`，过滤条件也需通过表达式校验。每个聚合保留自己的条件。`AVG(x) FILTER (WHERE p)` 拆分时，`SUM(x)` 和 `COUNT(x)` 都使用同一个 `FILTER (WHERE p)`。`EXPLAIN (VERBOSE)` 的 `Mirror SQL` 可用于核对。 [DuckDB 聚合过滤](https://duckdb.org/docs/current/sql/query_syntax/filter)
 
 会话模式开关变化会使 PostgreSQL 的缓存计划失效。允许带参数的查询保留已校验的查询树，执行时把参数替换为有类型的常量，再经同一个上游转换器生成镜像 SQL。已生成的镜像计划也会在执行时重新检查镜像、权限和会话状态。[Prism 衔接补丁](../patches/pg_duckdb-prism-executor.patch)
 
@@ -71,11 +75,17 @@ Prism 遍历已绑定的 PostgreSQL 查询树，校验表达式与各层基础�
 | --- | --- |
 | 列投影、整数比较、确定性排序规则下的文本等值比较、`IS NULL` | 共享 DuckDB 执行 |
 | 整数排序、`NULLS FIRST/LAST`、常量 `LIMIT/OFFSET` | 共享 DuckDB 执行 |
-| `COUNT`、整型 `COUNT(DISTINCT)`、整型 `SUM/MIN/MAX`、整数分组和受支持的 `HAVING` | 共享 DuckDB 执行 |
+| `COUNT`、整型 `COUNT(DISTINCT)`、整型 `SUM/MIN/MAX`、整数分组和受支持的 `HAVING`、聚合 `FILTER` | 共享 DuckDB 执行 |
 | 所有输入表均镜像的 `INNER JOIN` 和 `LEFT JOIN` | 共享 DuckDB 执行 |
 | 只读非递归 CTE（含 `MATERIALIZED`）、`FROM` 子查询、`row_number()` 窗口、整数 `+`、`-`、`*` | 共享 DuckDB 执行 |
-| 带绑定参数的上述查询，包括带引号的字符串、整数和 NULL | 共享 DuckDB 执行 |
+| `CASE`、`COALESCE`、`NULLIF`、`LIKE`、日期比较、有限日期的 `EXTRACT(YEAR …)`、部分 `SUBSTRING` | 共享 DuckDB 执行 |
+| `EXISTS`、标量子查询、`IN (SELECT …)`、`IN` 列表、`VALUES`、集合运算 | 已验证的只读形态走共享 DuckDB |
+| 可表示的精确数值加减乘和 `SUM`，直接输出的整型或 `numeric` 平均值和 `numeric` 除法 | 共享 DuckDB 扫描和聚合，必要时由 PG 完成最后一步精确除法 |
+| 比较条件中的固定精度 `AVG(numeric)`，含标量子查询 | 共享 DuckDB 执行 `SUM/COUNT`、精确除法和比较 |
+| 带绑定参数的上述查询，包括带引号的字符串、整数、可精确表示的小数和 NULL | 共享 DuckDB 执行 |
 | 同时访问镜像表和未镜像表，包括嵌套 CTE | 回退 |
 | 整数 `/`、用户自定义函数、写入型 CTE、仅大小写不同的冲突名称 | 回退 |
 
 镜像选择依据模式、查询形态和运行状态。应用语义回归覆盖绑定协议、generic/custom plan、按 LSN 等待、镜像不可用时的回退及严格模式。[接入验收脚本](../test/application.py)
+
+TPC-H SF 0.01 的 22 条原始 SQL 均通过严格镜像路由，结果与原生 PG 逐行一致。测试覆盖 Q17、Q22 的精确平均值下推、Q17 经 CDC 写入补充记录后的非空结果、聚合 `FILTER` 的远端 SQL，以及平均值舍入和溢出边界。 [TPC-H 小数据回归](../test/tpch.py)
