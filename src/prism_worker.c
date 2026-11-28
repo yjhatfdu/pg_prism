@@ -130,6 +130,7 @@ static instr_time batch_started;
 static XLogRecPtr applied_lsn;
 static XLogRecPtr decoded_lsn;
 static XLogRecPtr target_lsn;
+static XLogRecPtr incomplete_wal_boundary;
 static TimeLineID source_timeline;
 static bool source_in_recovery;
 static int64 rebuild_generation;
@@ -147,6 +148,31 @@ wal_boundary(TimeLineID *timeline, bool *in_recovery)
     *in_recovery = RecoveryInProgress();
     return *in_recovery ? GetXLogReplayRecPtr(timeline) : GetFlushRecPtr(timeline);
 }
+
+static int
+read_streaming_wal_page(XLogReaderState *reader, XLogRecPtr page, int length,
+                        XLogRecPtr record, char *buffer)
+{
+    int available;
+
+    /*
+     * The flush position can fall inside a record. Leave it for the next
+     * pass so complete transactions already decoded can be applied now.
+     */
+    if (page + length > target_lsn)
+    {
+        incomplete_wal_boundary = target_lsn;
+        return -1;
+    }
+    available = read_local_xlog_page(reader, page, length, record, buffer);
+    return available < 0 ? available : (int) Min((XLogRecPtr) available, target_lsn - page);
+}
+
+static XLogReaderRoutine prism_streaming_wal_reader = {
+    .page_read = read_streaming_wal_page,
+    .segment_open = wal_segment_open,
+    .segment_close = wal_segment_close,
+};
 
 static uint64
 retained_wal_bytes(void)
@@ -1593,7 +1619,7 @@ read_wal(LogicalDecodingContext *decode)
      * A commit record can decode a whole transaction. Test the row and
      * time limits between records so a source transaction is never split.
      */
-    while (decode->reader->EndRecPtr < target_lsn &&
+    while (decode->reader->EndRecPtr < target_lsn && incomplete_wal_boundary != target_lsn &&
            records < PRISM_BATCH_RECORDS && !batch_needs_flush())
     {
         char *error = NULL;
@@ -1626,7 +1652,7 @@ read_wal(LogicalDecodingContext *decode)
         CHECK_FOR_INTERRUPTS();
     }
 
-    at_wal_end = decoded_lsn >= target_lsn;
+    at_wal_end = decoded_lsn >= target_lsn || incomplete_wal_boundary == target_lsn;
     if (decoded_lsn > applied_lsn &&
         (!pending_rows || batch_needs_flush() || (at_wal_end && prism_flush_at_wal_end)))
         apply_batch(decoded_lsn);
@@ -1648,8 +1674,9 @@ begin_decoding(void)
     LogicalDecodingContext *decode;
 
     decoded_lsn = applied_lsn;
+    incomplete_wal_boundary = InvalidXLogRecPtr;
     publish_worker(PRISM_CATCHING_UP);
-    decode = CreateDecodingContext(applied_lsn, NIL, false, &prism_wal_reader,
+    decode = CreateDecodingContext(applied_lsn, NIL, false, &prism_streaming_wal_reader,
                                    NULL, NULL, NULL);
     XLogBeginRead(decode->reader, MyReplicationSlot->data.restart_lsn);
     return decode;
