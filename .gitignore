@@ -7,3 +7,5 @@
 __pycache__/
 /results/
 /.duckdb-bundle/
+/.prism-deps/
+/.prism-build/

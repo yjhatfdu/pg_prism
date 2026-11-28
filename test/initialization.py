@@ -26,7 +26,10 @@ def build_worker(args, root):
     source = root / "build"
     source.mkdir()
     shutil.copy(REPO / "Makefile", source)
+    shutil.copy(REPO / "VERSION", source)
     shutil.copy(REPO / "pg_prism.control", source)
+    (source / "tools").mkdir()
+    shutil.copy(REPO / "tools" / "dependencies.sh", source / "tools")
     shutil.copytree(REPO / "src", source / "src", ignore=shutil.ignore_patterns("*.o", "*.bc"))
     shutil.copy(HERE / "initialization_worker.h", source / "src")
     subprocess.run(["patch", "-s", "-p1", "-i", HERE / "initialization_worker.patch"], cwd=source, check=True)

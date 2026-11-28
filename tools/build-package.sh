@@ -11,43 +11,15 @@ case "$pg_version" in
     18.7) pg_sha=441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd ;;
     *) echo "Unsupported source version: $pg_version" >&2; exit 2 ;;
 esac
-duckdb_version=v2.0.1
-adapter_tag=v1.2.2
-adapter_commit=4e921ffbe4a16b3caec6cf24ca0151fa9d88032d
-duckdb_commit=8d78114e90a53823803660bf821f6073ac87da8c
-case "$(uname -s) $(uname -m)" in
-    "Darwin arm64")
-        platform=osx_arm64
-        duckdb_sha=d71e4800350f1135bc3f80a2e5cbcc01e199ca03759edf5a376db308b514b341
-        httpfs_sha=883b9f2626acd76c4fbe30aa452101465ad0e46adc1fe26b6c36447743b3ba17
-        quack_sha=7cb5adaf7f5bd9237fe3d85e85d75849bb97adb38bbddd6f324b6db6b11cc6c1
-        suffix=dylib
-        rpath=@loader_path/pg_prism
-        lz4_archive="$(pkg-config --variable=libdir liblz4)/liblz4.a"
-        [[ -f $lz4_archive ]] || { echo "Static LZ4 library not found: $lz4_archive" >&2; exit 1; }
-        adapter_dependencies="-lc++ $lz4_archive"
-        ;;
-    "Linux x86_64")
-        platform=linux_amd64
-        duckdb_sha=e25502612fed533a243b61f23a2a574daad030e7e88906222a5f0ab30d06769e
-        httpfs_sha=b66f800b84197768a9cc4d65c293d824c94f37f04b3d640c970d2e79aad8f7b0
-        quack_sha=3b6d81cbde2e5296ad389fed6a880fad5e331a3f6c6237a7c4c9fe5c91d91a5d
-        ;;
-    "Linux aarch64")
-        platform=linux_arm64
-        duckdb_sha=811e8b4d0226f5e531f583aadc798070ffb33b350e3823be563a2ebeb2c68593
-        httpfs_sha=d8bb1c0ecb28ca10c6be7d293f1518875bd1f0054beda8b5ffdde3b4436cbac3
-        quack_sha=72d5548f690e09fbd3d19d30475cb024f3c667989c79c3237e3f8478a7523c9b
-        ;;
-    *) echo "Unsupported build host: $(uname -s) $(uname -m)" >&2; exit 2 ;;
-esac
-if [[ $platform == linux_* ]]; then
-    suffix=so
-    rpath="'\$\$ORIGIN/pg_prism'"
-    adapter_dependencies="-lstdc++ $(pkg-config --libs liblz4)"
+repo=$(cd "$(dirname "$0")/.." && pwd)
+source "$repo/tools/dependencies.sh"
+platform=$(prism_host_platform)
+prism_dependency_assets "$platform"
+if [[ $platform == osx_arm64 ]]; then
+    lz4_archive="$(pkg-config --variable=libdir liblz4)/liblz4.a"
+    [[ -f $lz4_archive ]] || { echo "Static LZ4 library not found: $lz4_archive" >&2; exit 1; }
 fi
 
-repo=$(cd "$(dirname "$0")/.." && pwd)
 project_version=$(cat "$repo/VERSION")
 [[ $project_version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
 source_commit=$(git -C "$repo" rev-parse HEAD)
@@ -69,15 +41,11 @@ pg_prefix=$work/pg
 pg_config=$pg_prefix/bin/pg_config
 make_bin=${MAKE:-make}
 jobs=${JOBS:-4}
-arch_label=${platform/_/-}
 package_name=pg_prism-$project_version-pg$pg_version-$arch_label
 pg_archive=postgresql-$pg_version.tar.bz2
-duckdb_archive=duckdb-shared-libs-$arch_label.tar.gz
-mkdir "$work/logs" "$work/duckdb" "$work/extensions" "$work/artifacts" "$work/prism"
-
-download() {
-    curl --fail --silent --show-error --location --retry 3 "$1" -o "$2"
-}
+deps_cache=${DEPS_DIR:-$work/dependencies}
+deps_build=$work/deps-build
+mkdir "$work/logs" "$work/artifacts" "$work/prism"
 
 logged() {
     local name=$1
@@ -89,18 +57,12 @@ logged() {
     fi
 }
 
-download "https://ftp.postgresql.org/pub/source/v$pg_version/$pg_archive" "$work/$pg_archive"
-download "https://github.com/duckdb/duckdb/releases/download/$duckdb_version/$duckdb_archive" "$work/$duckdb_archive"
-(cd "$work" && printf '%s  %s\n' "$pg_sha" "$pg_archive" "$duckdb_sha" "$duckdb_archive" | shasum -a 256 -c -)
+prism_download "https://ftp.postgresql.org/pub/source/v$pg_version/$pg_archive" "$work/$pg_archive"
+(cd "$work" && printf '%s  %s\n' "$pg_sha" "$pg_archive" | shasum -a 256 -c -)
 tar -xf "$work/$pg_archive" -C "$work"
-tar -xf "$work/$duckdb_archive" -C "$work/duckdb"
-for extension in quack httpfs; do
-    download "https://extensions.duckdb.org/$duckdb_version/$platform/$extension.duckdb_extension.gz" \
-        "$work/extensions/$extension.gz"
-    gzip -dc "$work/extensions/$extension.gz" > "$work/extensions/$extension.duckdb_extension"
-done
-(cd "$work/extensions" && printf '%s  %s\n' "$httpfs_sha" httpfs.duckdb_extension \
-    "$quack_sha" quack.duckdb_extension | shasum -a 256 -c -)
+logged dependencies bash "$repo/tools/dependencies.sh" fetch "$platform" "$deps_cache"
+deps_cache=$(cd "$deps_cache" && pwd)
+logged dependency-cache-test bash "$repo/test/dependency_cache.sh" "$platform" "$deps_cache" "$make_bin"
 
 pg_source=$work/postgresql-$pg_version
 (
@@ -111,38 +73,21 @@ pg_source=$work/postgresql-$pg_version
 )
 [[ $("$pg_config" --version) == "PostgreSQL $pg_version" ]]
 
-adapter=$work/pg_duckdb
-logged adapter-clone git clone --depth 1 --branch "$adapter_tag" https://github.com/duckdb/pg_duckdb.git "$adapter"
-logged adapter-submodule git -C "$adapter" submodule update --init --depth 1 third_party/duckdb
-[[ $(git -C "$adapter" rev-parse HEAD) == "$adapter_commit" ]]
-[[ $(git -C "$adapter/third_party/duckdb" rev-parse HEAD) == "$duckdb_commit" ]]
-logged adapter-patch git -C "$adapter" apply "$repo/patches/pg_duckdb-prism-executor.patch"
-
-duckdb_lib=libduckdb.$suffix
-adapter_libdir=$adapter/third_party/duckdb/build/release/src
-mkdir -p "$adapter_libdir"
-cp "$work/duckdb/$duckdb_lib" "$adapter_libdir/$duckdb_lib"
-# Use module-relative paths without PGXS injecting the temporary PostgreSQL prefix.
-adapter_args=(PG_CONFIG="$pg_config" enable_rpath=no FULL_DUCKDB_LIB="$adapter_libdir/$duckdb_lib"
-    PG_DUCKDB_LINK_FLAGS="-Wl,-rpath,$rpath -L$adapter_libdir -lduckdb $adapter_dependencies")
 cp "$repo/Makefile" "$repo/pg_prism.control" "$repo/VERSION" "$work/prism/"
-mkdir "$work/prism/src"
+mkdir "$work/prism/src" "$work/prism/tools" "$work/prism/patches"
 cp "$repo"/src/*.c "$repo"/src/*.h "$work/prism/src/"
+cp "$repo/tools/dependencies.sh" "$work/prism/tools/"
+cp "$repo/patches/pg_duckdb-prism-executor.patch" "$work/prism/patches/"
 cp -R "$repo/sql" "$work/prism/"
-prism_args=(PG_CONFIG="$pg_config" enable_rpath=no DUCKDB_INCLUDEDIR="$work/duckdb" DUCKDB_LIBDIR="$work/duckdb"
-    DUCKDB_RPATH="$rpath" DUCKDB_BUNDLE_DIR="$work/extensions")
+prism_args=(PG_CONFIG="$pg_config" DEPS_DIR="$deps_cache" DEPS_BUILD_DIR="$deps_build")
 
 stage=$work/stage
-logged adapter-build "$make_bin" -C "$adapter" -j "$jobs" "${adapter_args[@]}"
 logged prism-build "$make_bin" -C "$work/prism" -j "$jobs" "${prism_args[@]}"
-logged adapter-install "$make_bin" -C "$adapter" "${adapter_args[@]}" DESTDIR="$stage" install
 logged prism-install "$make_bin" -C "$work/prism" "${prism_args[@]}" DESTDIR="$stage" install
 
 package=$work/$package_name
 mkdir -p "$package/share"
 mv "$stage$("$pg_config" --pkglibdir)" "$package/lib"
-mkdir "$package/lib/pg_prism"
-mv "$package/lib/$duckdb_lib" "$package/lib/pg_prism/"
 mv "$stage$("$pg_config" --sharedir)/extension" "$package/share/extension"
 install -m 755 "$repo/tools/install-package.sh" "$package/install.sh"
 if [[ $platform == linux_* ]]; then
@@ -178,7 +123,7 @@ fi
 cp "$repo/LICENSE" "$repo/THIRD_PARTY_NOTICES.md" "$package/"
 cp -R "$repo/licenses" "$package/"
 cp "$pg_source/COPYRIGHT" "$package/licenses/Build-PostgreSQL.txt"
-duck_notices=$adapter/third_party/duckdb
+duck_notices=$deps_build/pg_duckdb/third_party/duckdb
 (
     cd "$duck_notices"
     find third_party src/include/duckdb/storage/compression -type f \
@@ -205,7 +150,8 @@ duck_notices=$adapter/third_party/duckdb
             "$(shasum -a 256 "$lz4_archive" | awk '{print $1}')"
     fi
     printf '%s\n\n' "$("$pg_config" --configure)"
-    (cd "$work" && shasum -a 256 "$pg_archive" "$duckdb_archive" extensions/*.duckdb_extension)
+    (cd "$work" && shasum -a 256 "$pg_archive")
+    (cd "$deps_cache" && shasum -a 256 "${dep_files[@]}")
 } > "$package/BUILD-MANIFEST.txt"
 (cd "$package" && find lib share -type f -print | LC_ALL=C sort |
     while IFS= read -r file; do shasum -a 256 "$file"; done > SHA256SUMS)

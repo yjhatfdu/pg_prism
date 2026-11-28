@@ -2,109 +2,39 @@
 
 [English](quickstart.md) · [项目概览](../README.zh.md)
 
-为一张 PostgreSQL Heap 表创建镜像，确认分析查询走 Prism，再验证一笔已提交的更新能同步到镜像。
+pg_prism 适合对 PostgreSQL 业务表做扫描、关联和聚合的报表或仪表盘。写入仍由 PostgreSQL 处理，提交后的变更异步同步到 DuckDB 镜像。报表继续使用 PostgreSQL 连接和原来的 SQL。
 
-## 1. 安装并启动 PostgreSQL
+## 为表创建镜像
 
-安装 pg_prism 和配套的 pg_duckdb 适配器。预览版安装包对应 PostgreSQL 18.7 和 19.0。将 `PG_CONFIG` 指向目标 PostgreSQL 的 `pg_config`。[安装包](install.zh.md#构建与安装-ci-包) · [从源码构建](install.zh.md)
-
-在 shell 中用当前普通用户启动独立的演示集群。演示使用私有临时目录内的 Unix socket 连接。
-
-```sh
-pg_bin=$("$PG_CONFIG" --bindir)
-demo=$(mktemp -d /tmp/prism-demo.XXXXXX)
-mkdir "$demo/socket"
-"$pg_bin/initdb" -D "$demo/data" --locale=C --encoding=UTF8 --auth=trust
-cat >> "$demo/data/postgresql.conf" <<EOF
-listen_addresses = ''
-unix_socket_directories = '$demo/socket'
-shared_preload_libraries = 'pg_duckdb,pg_prism'
-EOF
-case "$("$PG_CONFIG" --version)" in
-  "PostgreSQL 18."*) printf '%s\n' 'wal_level = logical' >> "$demo/data/postgresql.conf" ;;
-esac
-"$pg_bin/pg_ctl" -D "$demo/data" -l "$demo/postgres.log" -w start
-"$pg_bin/psql" -X -h "$demo/socket" -d postgres -v ON_ERROR_STOP=1
-```
-
-使用已有实例时，将 `pg_duckdb` 和 `pg_prism` 加入 `shared_preload_libraries`。PostgreSQL 18 还需在重启前设置 `wal_level = logical`。PostgreSQL 19 可在默认 `wal_level = replica` 下随首个逻辑槽启用逻辑解码。重启后以超级用户连接 UTF-8 数据库。[实例配置与部署](install.zh.md#启用-postgresql)
-
-## 2. 登记镜像
-
-在开启自动提交的 `psql` 中执行下列语句。
+先在 PostgreSQL 中预加载两个模块。PostgreSQL 18 还需设置 `wal_level = logical`。以超级用户连接源表所在的数据库。示例使用已有的普通 Heap 表 `public.orders`，它有主键和数值列 `amount`。[安装并启用 pg_prism](install.zh.md#启用-postgresql)
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS pg_prism CASCADE;
-CREATE SCHEMA prism_demo;
+SELECT prism.create_mirror('public.orders');
 
-CREATE TABLE prism_demo.orders (
-    id bigint PRIMARY KEY,
-    amount bigint NOT NULL
-);
-
-INSERT INTO prism_demo.orders VALUES (1, 10), (2, 20), (3, 30);
-SELECT prism.create_mirror('prism_demo.orders');
-
-SELECT source, state, reason, snapshot_rows
+SELECT source, state, reason
 FROM prism.status
-WHERE source = 'prism_demo.orders'::regclass
-\watch 1
+WHERE source = 'public.orders'::regclass;
 ```
 
-登记提交后启动 worker。看到 `state` 为 `ready` 且 `snapshot_rows` 为 `3` 时按 Ctrl+C，回到同一个 `psql` 提示符。镜像一直未就绪时，查看 `reason`、`SELECT * FROM prism.node_status;` 和服务端日志。
+登记提交后开始构建初始快照。等 `state` 变为 `ready` 即可使用镜像。
 
-## 3. 确认查询走镜像
+## 让报表查询走镜像
+
+在报表会话里启用路由，查询继续使用原表名。
 
 ```sql
-SET prism.require_mirror = on;
+SET prism.enabled = on;
+SELECT sum(amount) AS total FROM public.orders;
 
-SELECT sum(amount) AS total FROM prism_demo.orders;
 EXPLAIN (ANALYZE, COSTS OFF)
-SELECT sum(amount) FROM prism_demo.orders;
+SELECT sum(amount) FROM public.orders;
 ```
 
-合计为 `60`。计划会显示 `Custom Scan (PrismMirrorScan)`、`Execution: Shared DuckDB via pg_duckdb and Quack` 和 DuckDB 算子树。严格模式下，读取用户表的查询无法使用镜像时会返回 SQLSTATE `55000`。允许回退的报表连接可设置 `prism.require_mirror = off` 和 `prism.enabled = on`。[会话模式与回退](query-routing.md)
+计划中的 `PrismMirrorScan` 和 DuckDB 算子树表明查询走了镜像。镜像不可用或查询不满足条件时，可回退到 PostgreSQL。需要强制查询走镜像时，设置 `prism.require_mirror = on`。
 
-按代价自动选路是试验性功能，默认关闭。演示使用严格模式，确保执行计划检查与 CDC 读取都走镜像。[试验性代价选路](query-routing.md#按代价选择执行路径试验性)
+## 应用接入
 
-## 4. 验证更新同步
-
-```sql
-UPDATE prism_demo.orders SET amount = 25 WHERE id = 2;
-SELECT pg_current_wal_insert_lsn() AS commit_lsn
-\gset
-
-SELECT prism.wait_until_applied(:'commit_lsn'::pg_lsn, 10000) AS caught_up;
-```
-
-`caught_up` 返回 `t` 后，将刚获取的 WAL 位置设为最低水位，读取更新后的合计。
-
-```sql
-SELECT set_config('prism.min_lsn', :'commit_lsn', false);
-SELECT sum(amount) AS total FROM prism_demo.orders;
-RESET prism.min_lsn;
-RESET prism.require_mirror;
-```
-
-合计为 `65`。若等待返回 `f`，先检查镜像状态。应用接入时，在主库写连接提交后获取 WAL 位置，再将其传给同一数据库的报表连接。[提交后读取](query-routing.md#提交后读取)
-
-## 5. 停止演示
-
-### 临时集群
-
-输入 `\q` 退出 `psql`，停止临时集群并删除第 1 步创建的目录。
-
-```sh
-"$pg_bin/pg_ctl" -D "$demo/data" -m fast -w stop &&
-  rm -rf -- "$demo"
-```
-
-### 已有实例
-
-如果使用已有实例，只需取消演示镜像登记并删除演示表和 schema。[镜像生命周期与运维](operations.md)
-
-```sql
-SELECT prism.drop_mirror('prism_demo.orders'::regclass);
-DROP TABLE prism_demo.orders;
-DROP SCHEMA prism_demo;
-```
+- 在报表连接上启用路由。需要立即读到本事务写入的数据时，使用事务连接。
+- 如果报表需要看到某次提交，把提交后的 WAL 位置传给报表连接，等待镜像同步到该位置。[提交后读取](query-routing.md#提交后读取)
+- 通过 `prism.status` 查看各表是否就绪，通过 `prism.node_status` 查看 worker 状态。[镜像运维](operations.md)

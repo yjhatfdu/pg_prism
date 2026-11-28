@@ -2,89 +2,75 @@
 
 [中文](install.zh.md) · [Quick start](quickstart.md)
 
-## Prerequisites
+## Build and install
 
-For a PGXS source build, use PostgreSQL 18 or 19 with the server development headers, GNU Make, a C compiler, and the DuckDB 2.0.1 C headers and shared library. Use the `pg_config` belonging to the target PostgreSQL instance. The [CI packages](#build-and-install-a-ci-package) target source-built PostgreSQL 18.7 and 19.0.
-
-Install pg_duckdb 1.2.2 against the same PostgreSQL and DuckDB shared library. Transparent query routing and automatic loading of the packaged Quack client use the [Prism adapter patch](../patches/pg_duckdb-prism-executor.patch). The adapter is tested against commit `4e921ffbe4a16b3caec6cf24ca0151fa9d88032d`. [PostgreSQL PGXS documentation](https://www.postgresql.org/docs/19/extend-pgxs.html)
-
-### Platforms and DuckDB assets
-
-Build in a native environment for the target PostgreSQL architecture. Download and verify the matching archive, which provides the shared library and C headers. The Makefile uses the platform identifier to fetch Quack and httpfs. [DuckDB 2.0.1 downloads and checksums](https://github.com/duckdb/duckdb/releases/expanded_assets/v2.0.1) · [DuckDB extension distribution](https://duckdb.org/docs/2.0/extensions/extension_distribution)
-
-| Target | DuckDB platform | Shared library archive | CI acceptance host |
-| --- | --- | --- | --- |
-| Darwin aarch64 (`arm64`) | `osx_arm64` | `duckdb-shared-libs-osx-arm64.tar.gz` | macOS 26 arm64 |
-| Linux amd64 (`x86_64`, glibc) | `linux_amd64` | `duckdb-shared-libs-linux-amd64.tar.gz` | Ubuntu 24.04 x86-64 |
-| Linux aarch64 (`arm64`, glibc) | `linux_arm64` | `duckdb-shared-libs-linux-arm64.tar.gz` | Ubuntu 24.04 arm64 |
-
-Use the platform minimum in each package's `BUILD-MANIFEST.txt` for installation. CI targets macOS 15.0 at link time and runs acceptance on macOS 26. The Linux modules built on Ubuntu 24.04 require glibc 2.38 or later and the host's C++ runtime and `liblz4.so.1`. On Ubuntu, install `libstdc++6` and `liblz4-1` if needed. Alpine/musl and older glibc distributions need separate builds and acceptance.
-
-On Apple Silicon, DuckDB 2.0.1's official Linux amd64 CLI rejected valid Quack and httpfs signatures under OrbStack's Rosetta backend. The same binaries and files loaded with signature checking enabled on OrbStack's fallback backend. The GitHub workflow uses a native x86-64 runner for Linux amd64. [OrbStack Rosetta setting](https://docs.orbstack.dev/settings#use-rosetta-to-run-intel-code)
-
-### Build pg_duckdb with the adapter
-
-Run the build from a writable directory. Set the paths below to your PostgreSQL installation, extracted DuckDB 2.0.1 release, and pg_prism checkout. If the DuckDB release archive puts the library and C headers together, use that directory for both DuckDB paths.
+Use GNU Make, C and C++17 compilers, Git, `pkg-config`, and the LZ4 development files. Install the PostgreSQL 18 or 19 server development files and select that installation's `pg_config`.
 
 ```sh
-export PG_CONFIG=/path/to/pg19/bin/pg_config
-export DUCKDB_LIBDIR=/path/to/duckdb/lib
-export DUCKDB_INCLUDEDIR=/path/to/duckdb/include
-prism_src=/path/to/pg_prism
-
-"$PG_CONFIG" --version
-git clone --depth 1 --branch v1.2.2 --recurse-submodules --shallow-submodules \
-  https://github.com/duckdb/pg_duckdb.git
-git -C pg_duckdb apply "$prism_src/patches/pg_duckdb-prism-executor.patch"
+export PG_CONFIG=/path/to/postgresql/bin/pg_config
+make download-deps
+make -j4
+make install
 ```
 
-Use pg_duckdb's PGXS Makefile to build and install the patched module. The following flags select the release shared library and use the headers from the pinned submodule. This build also needs a C++17 compiler, `pkg-config` and the LZ4 development package.
+You can also use `export PGXS=/path/to/pgxs.mk` in place of `PG_CONFIG`. Run `make install` with write access to the PostgreSQL installation. Stop PostgreSQL before replacing an installed version.
+
+`make download-deps` needs curl, gzip, and `shasum`. It can run without PostgreSQL or a compiler. It caches the pinned pg_duckdb and DuckDB sources, the DuckDB 2.0.1 shared library, and the signed Quack and httpfs files under `.prism-deps/`. The build verifies the inputs, applies the Prism patch and builds both PostgreSQL modules locally. Both modules load one DuckDB library from `$(pg_config --pkglibdir)/pg_prism/`. The extensions are installed in `$(pg_config --sharedir)/extension/pg_prism/`.
+
+### Build offline
+
+On a connected machine, create a dependency archive for the **target** platform. Use `osx_arm64` for macOS ARM, `linux_arm64` for Linux ARM, or `linux_amd64` for Linux x86-64. This example targets Linux x86-64.
 
 ```sh
-case "$(uname -s)" in
-  Darwin) shared_lib=libduckdb.dylib; cxx_runtime=-lc++; library_rpath=@loader_path ;;
-  Linux)  shared_lib=libduckdb.so; cxx_runtime=-lstdc++; library_rpath="'\$\$ORIGIN'" ;;
-esac
-
-pg_libdir=$("$PG_CONFIG" --pkglibdir)
-build_lib="$PWD/pg_duckdb/third_party/duckdb/build/release/src"
-mkdir -p "$build_lib"
-cp "$DUCKDB_LIBDIR/$shared_lib" "$build_lib/$shared_lib"
-flags="-Wl,-rpath,$library_rpath -L$build_lib -lduckdb $cxx_runtime $(pkg-config --libs liblz4)"
-
-make -C pg_duckdb PG_CONFIG="$PG_CONFIG" FULL_DUCKDB_LIB="$build_lib/$shared_lib" PG_DUCKDB_LINK_FLAGS="$flags"
-make -C pg_duckdb PG_CONFIG="$PG_CONFIG" FULL_DUCKDB_LIB="$build_lib/$shared_lib" PG_DUCKDB_LINK_FLAGS="$flags" install
+make archive-deps DEPS_PLATFORM=linux_amd64
 ```
 
-## Build and install pg_prism
-
-Use the same `PG_CONFIG` and DuckDB C headers. Link against the shared DuckDB library that the pg_duckdb install placed in PostgreSQL's module directory.
+Copy the source checkout and the archive from `.prism-deps/` to the target with the build prerequisites installed. Unpack from the root of the target checkout.
 
 ```sh
-make -C "$prism_src" DUCKDB_LIBDIR="$pg_libdir"
-make -C "$prism_src" DUCKDB_LIBDIR="$pg_libdir" install
+mkdir -p .prism-deps/linux_amd64
+tar -xzf /path/to/pg_prism-deps-linux_amd64.tar.gz -C .prism-deps/linux_amd64
+export PG_CONFIG=/path/to/postgresql/bin/pg_config
+make -j4
+make install
 ```
 
-The default build uses curl and gzip to stage signed DuckDB 2.0.1 builds of Quack and httpfs from the DuckDB extension repository. The cache is local to the checkout. On a platform that reports a different DuckDB platform identifier, set `DUCKDB_PLATFORM` to the value of DuckDB's `PRAGMA platform;`. For offline packaging, set `DUCKDB_BUNDLE_DIR` to an existing directory that contains both `quack.duckdb_extension` and `httpfs.duckdb_extension` for the target version and architecture.
+The build and install steps use the local cache. To install on a host without a build toolchain, use a [matching binary archive](#build-and-install-a-ci-package).
 
-```sh
-make -C "$prism_src" DUCKDB_LIBDIR="$pg_libdir" DUCKDB_BUNDLE_DIR=/path/to/signed-extensions
-make -C "$prism_src" DUCKDB_LIBDIR="$pg_libdir" DUCKDB_BUNDLE_DIR=/path/to/signed-extensions DESTDIR=/path/to/package-root install
-```
+### Use an existing DuckDB installation
 
-The installed files go under `$(pg_config --sharedir)/extension/pg_prism/`. This is the default `prism.extension_directory`. pg_prism and the patched pg_duckdb load the signed files by path. PostgreSQL startup and Prism queries can use these files offline.
-
-With the installation above, both modules find the shared DuckDB library next to themselves through `@loader_path` on Darwin and `$ORIGIN` on Linux. Install the library once in `$(pg_config --pkglibdir)`. Use the library and extension files from the same DuckDB release and platform across the deployment. If an instance already uses an incompatible DuckDB library, use a dedicated PostgreSQL installation for this bundle.
-
-If you already manage a separate DuckDB extension directory, set `prism.extension_directory` explicitly. A flat override containing both files uses the same loading path as the default bundle. For an existing versioned DuckDB extension cache, also set `duckdb.extension_directory` and register the installed plugins using the repository from which they were installed.
+Supply `DUCKDB_LIBDIR` and `DUCKDB_INCLUDEDIR` for a standalone PGXS build of pg_prism. Install the [patched pg_duckdb adapter](../patches/pg_duckdb-prism-executor.patch) at version 1.2.2 and use the same DuckDB 2.0.1 library for both modules. Set `DUCKDB_BUNDLE_DIR` to the directory containing the signed Quack and httpfs files for an offline standalone build. Use `prism.extension_directory` if the server should load those files from a separate directory.
 
 ## Enable in PostgreSQL
 
-Add `pg_duckdb` and `pg_prism` to the server's `shared_preload_libraries` alongside the configured libraries, then restart PostgreSQL. Once both libraries are loaded, each database can be activated online. [Disposable cluster example](quickstart.md#1-install-and-start-postgresql)
+Add `pg_duckdb` and `pg_prism` to the server's `shared_preload_libraries` alongside the configured libraries, then restart PostgreSQL. Once both libraries are loaded, each database can be activated online. [Disposable cluster example](#start-a-temporary-cluster)
 
 PostgreSQL 19's default `wal_level = replica` activates logical WAL when the first logical slot is created. `SHOW effective_wal_level` reports the active level. Each Prism worker allows its output plugin in its own session, so the instance's `output_plugin_libraries` can keep its default. [PostgreSQL 19 logical decoding](https://www.postgresql.org/docs/19/logicaldecoding-explanation.html)
 
 On PostgreSQL 18, set `wal_level = logical` in `postgresql.conf` on the primary and restart before registering mirrors. Verify it with `SHOW wal_level`. If you use physical standbys, the primary must generate logical WAL for their local Prism slots. PostgreSQL 18.7 also supports `output_plugin_libraries`. Prism configures its decoder in the worker session, so the instance can use the default allowlist. [PostgreSQL 18 WAL settings](https://www.postgresql.org/docs/18/runtime-config-wal.html) · [PostgreSQL 18 output plugin settings](https://www.postgresql.org/docs/18/runtime-config-replication.html#GUC-OUTPUT-PLUGIN-LIBRARIES)
+
+### Start a temporary cluster
+
+Run this example as a regular OS user. It starts PostgreSQL with a private Unix socket and opens `psql`.
+
+```sh
+pg_bin=$("$PG_CONFIG" --bindir)
+demo=$(mktemp -d /tmp/prism-demo.XXXXXX)
+mkdir "$demo/socket"
+"$pg_bin/initdb" -D "$demo/data" --locale=C --encoding=UTF8 --auth=trust
+cat >> "$demo/data/postgresql.conf" <<EOF
+listen_addresses = ''
+unix_socket_directories = '$demo/socket'
+shared_preload_libraries = 'pg_duckdb,pg_prism'
+EOF
+case "$("$PG_CONFIG" --version)" in
+  "PostgreSQL 18."*) printf '%s\n' 'wal_level = logical' >> "$demo/data/postgresql.conf" ;;
+esac
+"$pg_bin/pg_ctl" -D "$demo/data" -l "$demo/postgres.log" -w start
+"$pg_bin/psql" -X -h "$demo/socket" -d postgres -v ON_ERROR_STOP=1
+```
+
+When finished, exit `psql` with `\q` and stop the cluster with `"$pg_bin/pg_ctl" -D "$demo/data" -m fast -w stop`. The temporary cluster lives under `$demo`.
 
 ### Activate databases through SQL
 
@@ -141,6 +127,8 @@ Check `pg_available_extensions` to verify that PostgreSQL sees the installed fil
 ## Build and install a CI package
 
 The [package workflow](../.github/workflows/build-package.yml) builds PostgreSQL 18.7 and 19.0 from source on `macos-26`, `ubuntu-24.04`, and `ubuntu-24.04-arm`. It tests compatibility checks and rollback, then installs each archive into its build's PostgreSQL installation and exercises query routing, CDC, `EXPLAIN`, prepared statements, two-database activation, restart, and hot standby. Successful builds upload an archive and SHA-256 file as Actions artifacts.
+
+Check the platform minimum in the archive's `BUILD-MANIFEST.txt`. The macOS arm64 CI build targets macOS 15.0 and runs tests on macOS 26. Linux packages built on Ubuntu 24.04 require glibc 2.38 or later, the system C++ runtime, and `liblz4.so.1`. Alpine/musl needs its own build. On Apple Silicon, the Linux amd64 DuckDB 2.0.1 binaries passed extension signature checks in OrbStack's QEMU backend. Rosetta rejected the same signed files. Use a native Linux amd64 runner or QEMU for this test. [OrbStack Rosetta setting](https://docs.orbstack.dev/settings#use-rosetta-to-run-intel-code)
 
 Run the same pipeline locally from the repository root with the build dependencies installed. It needs a C++17 compiler, bison, flex, LZ4 and zlib development files, Git, curl, and Python 3. The build directory in this example is created by the script.
 

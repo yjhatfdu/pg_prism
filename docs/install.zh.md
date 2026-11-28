@@ -2,89 +2,75 @@
 
 [English](install.md) · [快速开始](quickstart.zh.md)
 
-## 构建依赖
+## 构建与安装
 
-用 PGXS 从源码构建时，准备 PostgreSQL 18 或 19 及服务端开发头文件、GNU Make、C 编译器，以及 DuckDB 2.0.1 的 C 头文件和动态库。使用目标 PostgreSQL 实例对应的 `pg_config`。[CI 安装包](#构建与安装-ci-包)对应源码构建的 PostgreSQL 18.7 和 19.0。
-
-pg_duckdb 1.2.2 使用同一套 PostgreSQL 和 DuckDB 动态库。透明查询路由和 Quack 客户端的自动加载需要应用 [Prism 适配补丁](../patches/pg_duckdb-prism-executor.patch)。该补丁在提交 `4e921ffbe4a16b3caec6cf24ca0151fa9d88032d` 上验证。[PostgreSQL PGXS 文档](https://www.postgresql.org/docs/19/extend-pgxs.html)
-
-### 平台与 DuckDB 发布文件
-
-在目标 PostgreSQL 架构的原生环境中构建。下载对应归档并核对 SHA-256，归档内含动态库和 C 头文件。Makefile 按 DuckDB 平台标识获取 Quack 和 httpfs。[DuckDB 2.0.1 下载与校验和](https://github.com/duckdb/duckdb/releases/expanded_assets/v2.0.1) · [DuckDB 扩展分发](https://duckdb.org/docs/2.0/extensions/extension_distribution)
-
-| 目标 | DuckDB 平台 | 动态库归档 | CI 验收环境 |
-| --- | --- | --- | --- |
-| Darwin aarch64（`arm64`） | `osx_arm64` | `duckdb-shared-libs-osx-arm64.tar.gz` | macOS 26 arm64 |
-| Linux amd64（`x86_64`、glibc） | `linux_amd64` | `duckdb-shared-libs-linux-amd64.tar.gz` | Ubuntu 24.04 x86-64 |
-| Linux aarch64（`arm64`、glibc） | `linux_arm64` | `duckdb-shared-libs-linux-arm64.tar.gz` | Ubuntu 24.04 arm64 |
-
-安装时以每份包的 `BUILD-MANIFEST.txt` 所列平台要求为准。CI 的 macOS 链接目标为 15.0，验收环境为 macOS 26。在 Ubuntu 24.04 上构建的 Linux 模块需要 glibc 2.38 或以上版本，以及宿主系统的 C++ 运行库和 `liblz4.so.1`。Ubuntu 可按需安装 `libstdc++6` 和 `liblz4-1`。Alpine/musl 和使用旧版 glibc 的发行版需要单独构建和验收。
-
-在 Apple Silicon 上，DuckDB 2.0.1 官方 Linux amd64 CLI 在 OrbStack 的 Rosetta 模式下拒绝了签名有效的 Quack 和 httpfs。切换到 OrbStack 的备用仿真后，原样的二进制和扩展文件通过了签名校验并成功加载。GitHub 工作流的 Linux amd64 作业使用原生 x86-64 runner。[OrbStack Rosetta 设置](https://docs.orbstack.dev/settings#use-rosetta-to-run-intel-code)
-
-### 构建带适配补丁的 pg_duckdb
-
-在可写目录中运行以下命令。将路径分别设为 PostgreSQL 安装目录下的 `pg_config`、解压得到的 DuckDB 2.0.1 动态库和头文件目录，以及 pg_prism 源码目录。如果 DuckDB 动态库和头文件解压到了同一目录，两个 DuckDB 路径都填该目录。
+准备 GNU Make、C 和 C++17 编译器、Git、`pkg-config`、LZ4 开发文件，以及 PostgreSQL 18 或 19 的服务端开发文件。选用目标 PostgreSQL 安装的 `pg_config`。
 
 ```sh
-export PG_CONFIG=/path/to/pg19/bin/pg_config
-export DUCKDB_LIBDIR=/path/to/duckdb/lib
-export DUCKDB_INCLUDEDIR=/path/to/duckdb/include
-prism_src=/path/to/pg_prism
-
-"$PG_CONFIG" --version
-git clone --depth 1 --branch v1.2.2 --recurse-submodules --shallow-submodules \
-  https://github.com/duckdb/pg_duckdb.git
-git -C pg_duckdb apply "$prism_src/patches/pg_duckdb-prism-executor.patch"
+export PG_CONFIG=/path/to/postgresql/bin/pg_config
+make download-deps
+make -j4
+make install
 ```
 
-用 pg_duckdb 的 PGXS Makefile 构建并安装已打补丁的模块。以下参数让构建使用 DuckDB 发布版动态库及固定版本子模块中的头文件。此步骤还需要 C++17 编译器、`pkg-config` 和 LZ4 开发包。
+也可以用 `export PGXS=/path/to/pgxs.mk` 选择目标安装。`make install` 需要 PostgreSQL 安装目录的写权限。升级现有安装前先停止 PostgreSQL。
+
+`make download-deps` 需要 curl、gzip 和 `shasum`，可以在没有 PostgreSQL 或编译器的机器上执行。它把固定版本的 pg_duckdb 和 DuckDB 源码、DuckDB 2.0.1 动态库、Quack 和 httpfs 签名文件缓存到 `.prism-deps/`。构建时校验依赖、自动应用 Prism 补丁，并编译两个 PG 模块。两个模块共享 `$(pg_config --pkglibdir)/pg_prism/` 里的 DuckDB 动态库，签名扩展安装到 `$(pg_config --sharedir)/extension/pg_prism/`。
+
+### 离线构建
+
+在联网机器上为**目标平台**生成依赖归档。macOS ARM 用 `osx_arm64`，Linux ARM 用 `linux_arm64`，Linux x86-64 用 `linux_amd64`。以下以 Linux x86-64 为例。
 
 ```sh
-case "$(uname -s)" in
-  Darwin) shared_lib=libduckdb.dylib; cxx_runtime=-lc++; library_rpath=@loader_path ;;
-  Linux)  shared_lib=libduckdb.so; cxx_runtime=-lstdc++; library_rpath="'\$\$ORIGIN'" ;;
-esac
-
-pg_libdir=$("$PG_CONFIG" --pkglibdir)
-build_lib="$PWD/pg_duckdb/third_party/duckdb/build/release/src"
-mkdir -p "$build_lib"
-cp "$DUCKDB_LIBDIR/$shared_lib" "$build_lib/$shared_lib"
-flags="-Wl,-rpath,$library_rpath -L$build_lib -lduckdb $cxx_runtime $(pkg-config --libs liblz4)"
-
-make -C pg_duckdb PG_CONFIG="$PG_CONFIG" FULL_DUCKDB_LIB="$build_lib/$shared_lib" PG_DUCKDB_LINK_FLAGS="$flags"
-make -C pg_duckdb PG_CONFIG="$PG_CONFIG" FULL_DUCKDB_LIB="$build_lib/$shared_lib" PG_DUCKDB_LINK_FLAGS="$flags" install
+make archive-deps DEPS_PLATFORM=linux_amd64
 ```
 
-## 构建并安装 pg_prism
-
-沿用同一个 `PG_CONFIG` 和 DuckDB C 头文件。链接 pg_duckdb 安装步骤放入 PostgreSQL 模块目录的 DuckDB 动态库。
+将源码及 `.prism-deps/` 下生成的归档复制到已准备好构建工具和 PostgreSQL 开发文件的目标机，在源码根目录解包。
 
 ```sh
-make -C "$prism_src" DUCKDB_LIBDIR="$pg_libdir"
-make -C "$prism_src" DUCKDB_LIBDIR="$pg_libdir" install
+mkdir -p .prism-deps/linux_amd64
+tar -xzf /path/to/pg_prism-deps-linux_amd64.tar.gz -C .prism-deps/linux_amd64
+export PG_CONFIG=/path/to/postgresql/bin/pg_config
+make -j4
+make install
 ```
 
-默认构建通过 curl 和 gzip 从 DuckDB 扩展仓库获取适用于 2.0.1 的签名版 Quack 和 httpfs，缓存位于源码目录内。如果自动识别的平台名称有差异，将 `DUCKDB_PLATFORM` 设置为 DuckDB 的 `PRAGMA platform;` 返回值。离线打包时，将 `DUCKDB_BUNDLE_DIR` 指向同时包含目标版本和架构的 `quack.duckdb_extension` 与 `httpfs.duckdb_extension` 的目录。
+构建和安装都读取本地缓存。目标机没有编译环境时，可以使用[匹配的二进制安装包](#构建与安装-ci-包)。
 
-```sh
-make -C "$prism_src" DUCKDB_LIBDIR="$pg_libdir" DUCKDB_BUNDLE_DIR=/path/to/signed-extensions
-make -C "$prism_src" DUCKDB_LIBDIR="$pg_libdir" DUCKDB_BUNDLE_DIR=/path/to/signed-extensions DESTDIR=/path/to/package-root install
-```
+### 复用已有的 DuckDB 安装
 
-扩展文件安装在 `$(pg_config --sharedir)/extension/pg_prism/`，这也是 `prism.extension_directory` 的默认值。pg_prism 和打过补丁的 pg_duckdb 都按路径加载这些签名文件。安装完成后，PG 启动和 Prism 查询都可离线运行。
-
-按上述方式安装后，两模块通过 Darwin 的 `@loader_path` 或 Linux 的 `$ORIGIN` 在模块同目录查找 DuckDB。只需在 `$(pg_config --pkglibdir)` 安装一份动态库。部署时使用同一 DuckDB 版本和平台的库与扩展文件。已有实例使用不兼容的 DuckDB 动态库时，为这套包使用单独的 PostgreSQL 安装。
-
-如果已有单独管理的 DuckDB 扩展目录，可以显式配置 `prism.extension_directory`。将两个扩展文件放在同一层目录下即可按默认方式加载。复用 DuckDB 的版本化缓存目录时，同时配置 `duckdb.extension_directory`，并使用原安装仓库登记对应插件。
+指定 `DUCKDB_LIBDIR` 和 `DUCKDB_INCLUDEDIR` 可通过 PGXS 单独构建 pg_prism。此时需要安装应用了 [Prism 补丁](../patches/pg_duckdb-prism-executor.patch)的 pg_duckdb 1.2.2，让两个模块使用同一份 DuckDB 2.0.1 动态库。离线构建再用 `DUCKDB_BUNDLE_DIR` 指向匹配的 Quack 和 httpfs 签名文件。若服务端使用独立的扩展目录，可配置 `prism.extension_directory`。
 
 ## 启用 PostgreSQL
 
-在 PostgreSQL 配置的 `shared_preload_libraries` 中加入 `pg_duckdb` 和 `pg_prism`，保留已有的预加载项，然后重启实例。预加载完成后，各数据库可独立在线启用。[独立集群示例](quickstart.zh.md#1-安装并启动-postgresql)
+在 PostgreSQL 配置的 `shared_preload_libraries` 中加入 `pg_duckdb` 和 `pg_prism`，保留已有的预加载项，然后重启实例。预加载完成后，各数据库可独立在线启用。[独立集群示例](#启动临时集群)
 
 PostgreSQL 19 默认的 `wal_level = replica` 会在创建第一个逻辑槽时启用逻辑 WAL，可用 `SHOW effective_wal_level` 查询当前级别。Prism worker 在自己的会话中放行其输出插件，实例的 `output_plugin_libraries` 可沿用默认配置。[PostgreSQL 19 逻辑解码](https://www.postgresql.org/docs/19/logicaldecoding-explanation.html)
 
 PostgreSQL 18 需要在主库的 `postgresql.conf` 设置 `wal_level = logical`，重启后用 `SHOW wal_level` 确认，再登记镜像。有物理备库时，主库生成的逻辑 WAL 也供备库上的 Prism 本地逻辑槽使用。PostgreSQL 18.7 也支持 `output_plugin_libraries`，Prism 在 worker 会话中配置其解码插件，实例可沿用默认允许列表。[PostgreSQL 18 WAL 配置](https://www.postgresql.org/docs/18/runtime-config-wal.html) · [PostgreSQL 18 输出插件配置](https://www.postgresql.org/docs/18/runtime-config-replication.html#GUC-OUTPUT-PLUGIN-LIBRARIES)
+
+### 启动临时集群
+
+以普通系统用户运行下列命令。它会通过私有 Unix socket 启动 PostgreSQL，并进入 `psql`。
+
+```sh
+pg_bin=$("$PG_CONFIG" --bindir)
+demo=$(mktemp -d /tmp/prism-demo.XXXXXX)
+mkdir "$demo/socket"
+"$pg_bin/initdb" -D "$demo/data" --locale=C --encoding=UTF8 --auth=trust
+cat >> "$demo/data/postgresql.conf" <<EOF
+listen_addresses = ''
+unix_socket_directories = '$demo/socket'
+shared_preload_libraries = 'pg_duckdb,pg_prism'
+EOF
+case "$("$PG_CONFIG" --version)" in
+  "PostgreSQL 18."*) printf '%s\n' 'wal_level = logical' >> "$demo/data/postgresql.conf" ;;
+esac
+"$pg_bin/pg_ctl" -D "$demo/data" -l "$demo/postgres.log" -w start
+"$pg_bin/psql" -X -h "$demo/socket" -d postgres -v ON_ERROR_STOP=1
+```
+
+结束后用 `\q` 退出 `psql`，执行 `"$pg_bin/pg_ctl" -D "$demo/data" -m fast -w stop` 停止集群。临时集群文件在 `$demo` 下。
 
 ### 通过 SQL 按库启用
 
@@ -141,6 +127,8 @@ ALTER EXTENSION pg_prism UPDATE TO '0.1.8';
 ## 构建与安装 CI 包
 
 [打包工作流](../.github/workflows/build-package.yml)在 `macos-26`、`ubuntu-24.04` 和 `ubuntu-24.04-arm` 上从源码构建 PostgreSQL 18.7 和 19.0。工作流先验证安装器的兼容检查和失败回滚，再将归档安装到对应的 PostgreSQL，验收查询路由、CDC、`EXPLAIN`、预备语句、多库启用、重启及热备。通过后将归档及 SHA-256 文件上传为 Actions artifacts。
+
+最低平台要求以包内的 `BUILD-MANIFEST.txt` 为准。macOS arm64 的 CI 构建以 15.0 为链接目标，在 macOS 26 上验收。Ubuntu 24.04 构建的 Linux 安装包需要 glibc 2.38 或以上、系统 C++ 运行库和 `liblz4.so.1`。Alpine/musl 需单独构建。在 Apple Silicon 上，Linux amd64 的 DuckDB 2.0.1 在 OrbStack 的 QEMU 后端通过了扩展签名校验，Rosetta 会拒绝同一批签名文件。验收该平台时可使用原生 runner 或 QEMU。[OrbStack Rosetta 设置](https://docs.orbstack.dev/settings#use-rosetta-to-run-intel-code)
 
 也可在仓库根目录执行同一套流程。准备 C++17 编译器、bison、flex、LZ4 和 zlib 开发包、Git、curl 和 Python 3。示例中的构建目录由脚本创建。
 

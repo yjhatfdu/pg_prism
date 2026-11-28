@@ -8,11 +8,11 @@ Each database with registered mirrors has a background worker that builds a cons
 
 ## Install
 
-The preview packages target **PostgreSQL 18.7 and 19.0**, **DuckDB 2.0.1**, and **pg_duckdb 1.2.2** with the Prism adapter. Both modules share one private DuckDB library, and the package includes signed Quack and httpfs extensions. CI builds packages for Darwin arm64 and Linux amd64 and arm64. Set `wal_level = logical` on PostgreSQL 18 before registering mirrors. [Install and platform verification](docs/install.md#platforms-and-duckdb-assets) · [CI packages](docs/install.md#build-and-install-a-ci-package)
+The preview packages target **PostgreSQL 18.7 and 19.0**, **DuckDB 2.0.1**, and **pg_duckdb 1.2.2** with the Prism adapter. Both modules share one private DuckDB library, and the package includes signed Quack and httpfs extensions. CI builds packages for Darwin arm64 and Linux amd64 and arm64. Set `wal_level = logical` on PostgreSQL 18 before registering mirrors. [Install and platform verification](docs/install.md#build-and-install) · [CI packages](docs/install.md#build-and-install-a-ci-package)
 
 ## Quickstart
 
-The [quick start](docs/quickstart.md) walks through a private PostgreSQL cluster, the first mirror, a DuckDB execution plan, and an update followed through CDC. On an instance with both libraries preloaded, register an existing `orders` table in its database.
+The [quick start](docs/quickstart.md) shows how to register an existing table, route a reporting query, and tell when the mirror is ready. On an instance with both libraries preloaded, register an existing `orders` table in its database.
 
 ```sql
 CREATE EXTENSION pg_prism CASCADE;
@@ -46,7 +46,7 @@ PostgreSQL serves writes, transaction-sensitive reads and queries that need row-
 
 | Topic | English | 中文 |
 | --- | --- | --- |
-| First mirror and CDC check | [Quick start](docs/quickstart.md) | [快速开始](docs/quickstart.zh.md) |
+| First mirror and reporting query | [Quick start](docs/quickstart.md) | [快速开始](docs/quickstart.zh.md) |
 | Build, installation and upgrades | [Install](docs/install.md) | [安装](docs/install.zh.md) |
 | Session settings, freshness and EXPLAIN | [Query routing](docs/query-routing.en.md) | [查询路由](docs/query-routing.md) |
 | Monitoring, recovery and standby setup | [Operations](docs/operations.en.md) | [镜像运维](docs/operations.md) |

@@ -8,11 +8,11 @@ pg_prism 为 PostgreSQL Heap 表维护本地 DuckDB 镜像。PostgreSQL 处理�
 
 ## 安装
 
-预览版安装包面向 **PostgreSQL 18.7 和 19.0**、**DuckDB 2.0.1** 和应用 Prism 适配补丁的 **pg_duckdb 1.2.2**。两个模块共用一份私有 DuckDB 动态库，包中同时包含签名的 Quack 和 httpfs。CI 为 Darwin arm64、Linux amd64 和 Linux arm64 构建包。PostgreSQL 18 需要先设置 `wal_level = logical` 再登记镜像。[安装与平台验证](docs/install.zh.md#平台与-duckdb-发布文件) · [CI 包](docs/install.zh.md#构建与安装-ci-包)
+预览版安装包面向 **PostgreSQL 18.7 和 19.0**、**DuckDB 2.0.1** 和应用 Prism 适配补丁的 **pg_duckdb 1.2.2**。两个模块共用一份私有 DuckDB 动态库，包中同时包含签名的 Quack 和 httpfs。CI 为 Darwin arm64、Linux amd64 和 Linux arm64 构建包。PostgreSQL 18 需要先设置 `wal_level = logical` 再登记镜像。[安装与平台验证](docs/install.zh.md#构建与安装) · [CI 包](docs/install.zh.md#构建与安装-ci-包)
 
 ## 快速开始
 
-[完整快速开始](docs/quickstart.zh.md)演示如何从独立集群开始建镜像、查看 DuckDB 执行计划，以及用一笔更新验证 CDC。在已经预加载两个模块的实例上，可在已有 `orders` 源表的数据库执行以下 SQL。
+[快速开始](docs/quickstart.zh.md)展示如何登记已有表、验证报表是否走镜像，以及应用如何处理异步同步。在已经预加载两个模块的实例上，可在已有 `orders` 源表的数据库执行以下 SQL。
 
 ```sql
 CREATE EXTENSION pg_prism CASCADE;
@@ -46,7 +46,7 @@ EXPLAIN (ANALYZE, COSTS OFF) SELECT sum(amount) FROM orders;
 
 | 主题 | 中文 | English |
 | --- | --- | --- |
-| 创建首张镜像并验证 CDC | [快速开始](docs/quickstart.zh.md) | [Quick start](docs/quickstart.md) |
+| 创建首张镜像并运行报表查询 | [快速开始](docs/quickstart.zh.md) | [Quick start](docs/quickstart.md) |
 | 构建、安装及升级 | [安装](docs/install.zh.md) | [Install](docs/install.md) |
 | 会话设置、提交后读取与执行计划 | [查询路由](docs/query-routing.md) | [Query routing](docs/query-routing.en.md) |
 | 监控、恢复与备库 | [镜像运维](docs/operations.md) | [Operations](docs/operations.en.md) |
