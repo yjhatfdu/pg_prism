@@ -88,6 +88,8 @@ Prism 校验已绑定的查询树、各层表是否可读镜像及已知的跨�
 
 用于排序和比较的 `AVG` 可在镜像端完成，输入可以是整数表达式或已知精度和小数位数的 `numeric` 列。比较支持 `HAVING` 和标量子查询中的平均值及其加减乘表达式。DuckDB 计算 `SUM(x)` 和非空的 `COUNT(x)`，再用插件注册的精确除法计算平均值。除法按 PG 19 的规则选择小数位数，恰好半值时向远离零的方向舍入。中间和超出 DuckDB 的 `DECIMAL(38,s)` 范围，或平均值无法精确存入 `DECIMAL(38,24)` 时，按镜像查询失败规则处理。 [镜像平均值实现](../src/prism_numeric.c)
 
+整数 `/` 按 PostgreSQL 解析出的 `smallint`、`integer` 或 `bigint` 返回类型下推到 DuckDB 的 `//`。商向零截断，除零和溢出分别返回 SQLSTATE `22012` 和 `22003`。
+
 `EXTRACT` 的已支持日期和时间单位保留 PG 的数值类型和公元前年份。兼容的三参数 `regexp_replace` 使用同一个 DuckDB 函数，并保留 PG 默认的换行匹配行为。涉及正则选择顺序、特有转义或 locale 的表达式可能回退，具体取决于两个引擎的语义。 [PostgreSQL 模式匹配](https://www.postgresql.org/docs/19/functions-matching.html) [DuckDB 正则表达式](https://duckdb.org/docs/2.0/sql/functions/regular_expressions)
 
 受支持的聚合可带 `FILTER (WHERE ...)`，过滤条件也需通过表达式校验。每个聚合保留自己的条件。`AVG(x) FILTER (WHERE p)` 拆分时，`SUM(x)` 和 `COUNT(x)` 都使用同一个 `FILTER (WHERE p)`。`EXPLAIN (VERBOSE)` 的 `Mirror SQL` 可用于核对。 [DuckDB 聚合过滤](https://duckdb.org/docs/current/sql/query_syntax/filter)

@@ -45,6 +45,13 @@ def route_test(node):
         result = run(args, sql, check=False)
         assert result.returncode and message in result.stderr, result.stderr
 
+    def division_error(query, mode):
+        args = [node.bindir / "psql", "-XAtq", "-vON_ERROR_STOP=1", *node.connection, "-d", "postgres"]
+        result = run(args, "\\set VERBOSITY verbose\n" + mode + query + ";", check=False)
+        error = re.search(r"^ERROR:\s+(\w{5}): (.+)$", result.stderr, re.MULTILINE)
+        assert result.returncode and error, (query, mode, result.stderr)
+        return error.groups()
+
     try:
         node.initialize()
         node.start()
@@ -61,6 +68,8 @@ def route_test(node):
         node.pg("""
             CREATE TABLE sales(id bigint PRIMARY KEY, customer integer, amount bigint, memo varchar(80), active bool);
             CREATE TABLE customers(id integer PRIMARY KEY, region integer);
+            CREATE TABLE divisions(id integer PRIMARY KEY, a2 smallint, a4 integer, a8 bigint,
+                                   b2 smallint, b4 integer, b8 bigint);
             CREATE TABLE heap_only(id integer PRIMARY KEY, flag integer);
             CREATE SCHEMA branch;
             CREATE TABLE branch.sales(id bigint PRIMARY KEY, amount bigint);
@@ -71,14 +80,22 @@ def route_test(node):
             INSERT INTO customers VALUES (1,10),(2,20),(3,10),(4,30);
             INSERT INTO heap_only VALUES (1,1),(2,2);
             INSERT INTO branch.sales VALUES (1,100),(4,200);
+            INSERT INTO divisions VALUES
+                (1,5,5,5,2,2,2), (2,-5,-5,-5,2,2,2),
+                (3,5,5,5,-2,-2,-2), (4,-5,-5,-5,-2,-2,-2),
+                (5,NULL,NULL,NULL,0,0,0), (6,5,5,5,NULL,NULL,NULL),
+                (7,32767,2147483647,9223372036854775807,1,1,1),
+                (8,-32768,-2147483648,-9223372036854775808,-1,-1,-1),
+                (9,5,5,5,0,0,0);
             BEGIN;
             SELECT prism.create_mirror('sales');
             SELECT prism.create_mirror('customers');
             SELECT prism.create_mirror('branch.sales');
+            SELECT prism.create_mirror('divisions');
             COMMIT;
             GRANT SELECT (id,customer) ON sales TO analyst;
         """)
-        wait_for(lambda: node.pg("SELECT count(*) FROM prism.status WHERE state='ready'"), "3")
+        wait_for(lambda: node.pg("SELECT count(*) FROM prism.status WHERE state='ready'"), "4")
         assert "PrismMirrorScan" not in node.pg(EXPLAIN + "SELECT count(*) FROM sales;")
 
         compare("projection, filter, order, offset and limit",
@@ -128,9 +145,40 @@ def route_test(node):
                 "JOIN public.sales o ON s.id=o.id ORDER BY s.id",
                 (f"prism_mirror.r_{public_oid}", f"prism_mirror.r_{branch_oid}", "MATERIALIZED"))
 
-        division = "SELECT id,amount / 2 FROM sales ORDER BY id"
-        assert node.pg("SET prism.enabled=on; " + division) == node.pg(division)
-        assert MIRROR not in node.pg("SET prism.enabled=on; " + EXPLAIN + division)
+        native = "SET prism.enabled=off; "
+        strict = "SET prism.require_mirror=on; "
+        widths = {2: "smallint", 4: "integer", 8: "bigint"}
+        pairs = [(left, right) for left in widths for right in widths]
+        quotients = ", ".join(f"a{left} / b{right} AS div_{left}_{right}" for left, right in pairs)
+        division = f"SELECT id, {quotients} FROM divisions WHERE id < 8 ORDER BY id"
+        assert node.pg(strict + division) == node.pg(native + division)
+        types = ["id|integer", *(f"div_{left}_{right}|{widths[max(left, right)]}" for left, right in pairs)]
+        assert describe(strict, division).splitlines() == describe(native, division).splitlines() == types
+        assert_remote(node.pg(strict + EXPLAIN + division), "//")
+
+        widened = "SELECT a2 / b4, a2 / b8, a4 / b8 FROM divisions WHERE id=8"
+        assert node.pg(strict + widened) == node.pg(native + widened) == "32768|32768|2147483648"
+        predicate = "SELECT id FROM sales WHERE amount / 2 = 7 ORDER BY id"
+        assert node.pg(strict + predicate) == node.pg(native + predicate) == "2"
+        assert_remote(node.pg(strict + EXPLAIN + predicate), "//", "WHERE")
+        prepared = ("SET plan_cache_mode=force_generic_plan; PREPARE quotient(smallint) AS "
+                    "SELECT amount / $1 FROM sales WHERE id=2; EXECUTE quotient(-2);")
+        assert node.pg(strict + prepared) == node.pg(native + prepared) == "-7"
+
+        for left, right in pairs:
+            zero = f"SELECT a{left} / b{right} FROM divisions WHERE id=9"
+            assert division_error(zero, strict) == division_error(zero, native) == ("22012", "division by zero"), zero
+            if left >= right:
+                overflow = f"SELECT a{left} / b{right} FROM divisions WHERE id=8"
+                expected = ("22003", f"{widths[left]} out of range")
+                assert division_error(overflow, strict) == division_error(overflow, native) == expected, overflow
+        zero = "SELECT a8 / b8 FROM divisions WHERE id=9"
+        overflow = "SELECT a8 / b8 FROM divisions WHERE id=8"
+        assert division_error(EXPLAIN + zero, strict) == ("22012", "division by zero")
+        assert division_error(EXPLAIN + overflow, strict) == ("22003", "bigint out of range")
+        assert division_error(zero, "SET prism.enabled=on; ") == ("22012", "division by zero")
+        print("PASS: integer division pushdown, all nine type pairs, zero, and overflow", flush=True)
+
         custom_function = "SELECT plus_ten(id) FROM sales ORDER BY id"
         assert node.pg("SET prism.enabled=on; " + custom_function) == node.pg(custom_function)
         assert MIRROR not in node.pg("SET prism.enabled=on; " + EXPLAIN + custom_function)

@@ -23,15 +23,16 @@ index 74318fa..4329d46 100644
  
  } // namespace pgduckdb
 diff --git a/include/pgduckdb/pgduckdb_ruleutils.h b/include/pgduckdb/pgduckdb_ruleutils.h
-index 05ca704..0599ca5 100644
+index 05ca704..28c79b1 100644
 --- a/include/pgduckdb/pgduckdb_ruleutils.h
 +++ b/include/pgduckdb/pgduckdb_ruleutils.h
-@@ -11,6 +11,10 @@ typedef struct StarReconstructionContext {
+@@ -11,6 +11,11 @@ typedef struct StarReconstructionContext {
  char *pgduckdb_relation_name(Oid relid);
  char *pgduckdb_function_name(Oid function_oid, bool *use_variadic_p);
  char *pgduckdb_get_querydef(Query *);
 +char *pgduckdb_prism_get_querydef(Query *, List *, List *);
 +bool pgduckdb_prism_deparsing(void);
++bool pgduckdb_prism_integer_division(Oid function);
 +bool pgduckdb_prism_finishes_numeric(const Node *);
 +void pgduckdb_prism_bind_numeric_outputs(Query *);
  char *pgduckdb_get_tabledef(Oid relation_id);
@@ -127,10 +128,18 @@ index b4c854d..0e1e628 100644
  }
  
 diff --git a/src/pgduckdb_node.cpp b/src/pgduckdb_node.cpp
-index 7c374ff..a954aed 100644
+index 7c374ff..12d2b80 100644
 --- a/src/pgduckdb_node.cpp
 +++ b/src/pgduckdb_node.cpp
-@@ -10,17 +10,23 @@
+@@ -2,6 +2,7 @@
+ #include "duckdb.hpp"
+ #include "duckdb/common/exception/conversion_exception.hpp"
+ #include "duckdb/common/exception.hpp"
++#include "duckdb/common/error_data.hpp"
+ #include "duckdb/main/query_result_stream.hpp"
+
+ #include "pgduckdb/logger.hpp"
+@@ -10,17 +11,23 @@
  #include "pgduckdb/pgduckdb_types.hpp"
  #include "pgduckdb/vendor/pg_explain.hpp"
  #include "pgduckdb/pg/explain.hpp"
@@ -154,7 +163,7 @@ index 7c374ff..a954aed 100644
  #include "pgduckdb/utility/cpp_wrapper.hpp"
  #include "pgduckdb/utility/signal_guard.hpp"
  
-@@ -42,6 +48,7 @@ typedef struct DuckdbScanState {
+@@ -42,6 +49,7 @@ typedef struct DuckdbScanState {
  	const Query *query;
  	ParamListInfo params;
  	duckdb::Connection *duckdb_connection;
@@ -162,7 +171,7 @@ index 7c374ff..a954aed 100644
  	duckdb::PreparedStatement *prepared_statement;
  	bool is_executed;
  	bool fetch_next;
-@@ -246,7 +253,7 @@ ExecuteQuery(DuckdbScanState *state) {
+@@ -246,7 +254,7 @@ ExecuteQuery(DuckdbScanState *state) {
  	// result. This is required for cases like CTAS from a Postgres table, where allowing streaming results could lead
  	// to race conditions on Postgres resources.
  	// Checkout discussion: https://github.com/duckdb/pg_duckdb/discussions/866
@@ -171,7 +180,7 @@ index 7c374ff..a954aed 100644
  	auto pending = prepared.Submit(named_values);
  	if (pending->HasError()) {
  		return pending->ThrowError();
-@@ -350,6 +357,30 @@ struct CancelInterruptsHoldoffGuard {
+@@ -350,6 +358,30 @@ struct CancelInterruptsHoldoffGuard {
  	CancelInterruptsHoldoffGuard &operator=(const CancelInterruptsHoldoffGuard &) = delete;
  };
  
@@ -202,7 +211,7 @@ index 7c374ff..a954aed 100644
  static TupleTableSlot *
  Duckdb_ExecCustomScan_Cpp(CustomScanState *node) {
  	CancelInterruptsHoldoffGuard cancel_holdoff_guard;
-@@ -361,7 +392,7 @@ Duckdb_ExecCustomScan_Cpp(CustomScanState *node) {
+@@ -361,7 +393,7 @@ Duckdb_ExecCustomScan_Cpp(CustomScanState *node) {
  		TupleTableSlot *slot = duckdb_scan_state->css.ss.ss_ScanTupleSlot;
  		MemoryContext old_context;
  
@@ -211,7 +220,7 @@ index 7c374ff..a954aed 100644
  			ExecClearTuple(slot);
  			return slot;
  		}
-@@ -393,6 +424,8 @@ Duckdb_ExecCustomScan_Cpp(CustomScanState *node) {
+@@ -393,6 +425,8 @@ Duckdb_ExecCustomScan_Cpp(CustomScanState *node) {
  			auto value = duckdb_scan_state->current_data_chunk->GetValue(col, duckdb_scan_state->current_row);
  			if (value.IsNull()) {
  				slot->tts_isnull[col] = true;
@@ -220,7 +229,7 @@ index 7c374ff..a954aed 100644
  			} else {
  				slot->tts_isnull[col] = false;
  				if (!pgduckdb::ConvertDuckToPostgresValue(slot, value, col)) {
-@@ -520,8 +553,102 @@ Duckdb_ExplainCustomScan(CustomScanState *node, List * /*ancestors*/, ExplainSta
+@@ -520,8 +554,148 @@ Duckdb_ExplainCustomScan(CustomScanState *node, List * /*ancestors*/, ExplainSta
  	InvokeCPPFunc(Duckdb_ExplainCustomScan_Cpp, node, es);
  }
  
@@ -243,8 +252,49 @@ index 7c374ff..a954aed 100644
 +	return pgduckdb::IsExtensionRegistered() && pgduckdb::IsDuckdbExecutionAllowed();
 +}
 +
++struct PrismDivisionError {
++	int sqlstate;
++	const char *message;
++};
++
++static PrismDivisionError
++PrismDivisionFailure(const std::exception &exception) {
++	const duckdb::ErrorData error(exception);
++	const auto &raw_message = error.RawMessage();
++	const auto message = raw_message.substr(0, raw_message.find('\n'));
++	static constexpr char zero_prefix[] = "Division by zero in expression ";
++
++	// Quack preserves the exception type. DuckDB can append the failing
++	// expression on a separate line, so match the primary message only.
++	if (error.Type() == duckdb::ExceptionType::INVALID_INPUT &&
++	    message.compare(0, sizeof(zero_prefix) - 1, zero_prefix) == 0) {
++		return {ERRCODE_DIVISION_BY_ZERO, "division by zero"};
++	}
++	if (error.Type() == duckdb::ExceptionType::OUT_OF_RANGE) {
++		if (message == "Overflow in division of -32768 / -1") {
++			return {ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "smallint out of range"};
++		}
++		if (message == "Overflow in division of -2147483648 / -1") {
++			return {ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range"};
++		}
++		if (message == "Overflow in division of -9223372036854775808 / -1") {
++			return {ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range"};
++		}
++	}
++	return {};
++}
++
++static void
++ReportPrismDivisionFailure(PrismDivisionError error) {
++	// Report only after C++ exceptions and local resource owners are unwound.
++	if (error.sqlstate) {
++		ereport(ERROR, (errcode(error.sqlstate), errmsg_internal("%s", error.message)));
++	}
++}
++
 +static void *
 +PrismStart(CustomScanState *parent, const char *query) {
++	PrismDivisionError error {};
 +	try {
 +		auto connection = pgduckdb::DuckDBManager::CreateConnection();
 +		auto loaded = connection->Query("LOAD quack");
@@ -254,7 +304,7 @@ index 7c374ff..a954aed 100644
 +
 +		auto prepared = connection->Prepare(query);
 +		if (prepared->HasError()) {
-+			return nullptr;
++			prepared->GetErrorObject().Throw();
 +		}
 +		auto *slot = parent->ss.ss_ScanTupleSlot;
 +		auto *desc = slot->tts_tupleDescriptor;
@@ -285,22 +335,27 @@ index 7c374ff..a954aed 100644
 +		state->prism_remote = true;
 +		state->fetch_next = true;
 +		return state;
-+	} catch (const std::exception &) {
-+		return nullptr;
++	} catch (const std::exception &exception) {
++		error = PrismDivisionFailure(exception);
 +	}
++	ReportPrismDivisionFailure(error);
++	return nullptr;
 +}
 +
 +static bool
 +PrismFetch(void *handle, TupleTableSlot **slot) {
 +	auto previous_context = CurrentMemoryContext;
++	PrismDivisionError error {};
 +	try {
 +		auto *state = static_cast<DuckdbScanState *>(handle);
 +		*slot = Duckdb_ExecCustomScan_Cpp(&state->css);
 +		return true;
-+	} catch (const std::exception &) {
++	} catch (const std::exception &exception) {
 +		MemoryContextSwitchTo(previous_context);
-+		return false;
++		error = PrismDivisionFailure(exception);
 +	}
++	ReportPrismDivisionFailure(error);
++	return false;
 +}
 +
 +static void
@@ -319,15 +374,23 @@ index 7c374ff..a954aed 100644
 +
  void
  DuckdbInitNode() {
-+	*find_rendezvous_variable("pg_duckdb.prism_executor_v6") = &prism_executor;
++	*find_rendezvous_variable("pg_duckdb.prism_executor_v7") = &prism_executor;
  	/* setup scan methods */
  	memset(&duckdb_scan_scan_methods, 0, sizeof(duckdb_scan_scan_methods));
  	duckdb_scan_scan_methods.CustomName = "DuckDBScan";
 diff --git a/src/pgduckdb_ruleutils.cpp b/src/pgduckdb_ruleutils.cpp
-index 267283d..bcc5bc7 100644
+index 267283d..94f7d73 100644
 --- a/src/pgduckdb_ruleutils.cpp
 +++ b/src/pgduckdb_ruleutils.cpp
-@@ -47,6 +47,37 @@ extern "C" {
+@@ -24,6 +24,7 @@ extern "C" {
+ #include "parser/parse_expr.h"
+ #include "parser/parse_relation.h"
+ #include "utils/builtins.h"
++#include "utils/fmgroids.h"
+ #include "utils/guc.h"
+ #include "utils/lsyscache.h"
+ #include "utils/relcache.h"
+@@ -47,6 +48,55 @@ extern "C" {
  extern "C" {
  bool outermost_query = true;
  
@@ -341,6 +404,24 @@ index 267283d..bcc5bc7 100644
 +bool
 +pgduckdb_prism_deparsing(void) {
 +	return prism_mirror_relations != NIL;
++}
++
++bool
++pgduckdb_prism_integer_division(Oid function) {
++	switch (function) {
++	case F_INT2DIV:
++	case F_INT4DIV:
++	case F_INT8DIV:
++	case F_INT24DIV:
++	case F_INT42DIV:
++	case F_INT28DIV:
++	case F_INT82DIV:
++	case F_INT48DIV:
++	case F_INT84DIV:
++		return true;
++	default:
++		return false;
++	}
 +}
 +
 +bool
@@ -365,7 +446,7 @@ index 267283d..bcc5bc7 100644
  char *
  pgduckdb_function_name(Oid function_oid, bool *use_variadic_p) {
  	if (!pgduckdb::IsDuckdbOnlyFunction(function_oid)) {
-@@ -323,6 +354,9 @@ pgduckdb_reconstruct_star_step(StarReconstructionContext *ctx, ListCell *tle_cel
+@@ -323,6 +373,9 @@ pgduckdb_reconstruct_star_step(StarReconstructionContext *ctx, ListCell *tle_cel
  
  bool
  pgduckdb_replace_subquery_with_view(Query *query, StringInfo buf) {
@@ -375,7 +456,7 @@ index 267283d..bcc5bc7 100644
  	FuncExpr *func_expr = pgduckdb::GetDuckdbViewExprFromQuery(query);
  	if (!func_expr) {
  		/* Not a duckdb.view query, so we don't need to do anything */
-@@ -569,6 +603,12 @@ pgduckdb_db_and_schema_string(const char *postgres_schema_name, const char *duck
+@@ -569,6 +622,12 @@ pgduckdb_db_and_schema_string(const char *postgres_schema_name, const char *duck
   */
  char *
  pgduckdb_relation_name(Oid relation_oid) {
@@ -388,7 +469,7 @@ index 267283d..bcc5bc7 100644
  	HeapTuple tp = SearchSysCache1(RELOID, ObjectIdGetDatum(relation_oid));
  	if (!HeapTupleIsValid(tp))
  		elog(ERROR, "cache lookup failed for relation %u", relation_oid);
-@@ -611,6 +651,45 @@ pgduckdb_get_querydef(Query *query) {
+@@ -611,6 +670,45 @@ pgduckdb_get_querydef(Query *query) {
  	return result;
  }
  
@@ -435,7 +516,7 @@ index 267283d..bcc5bc7 100644
   * pgduckdb_get_tabledef returns the definition of a given table. This
   * definition includes table's schema, default column values, not null and check
 diff --git a/src/vendor/pg_ruleutils_19.c b/src/vendor/pg_ruleutils_19.c
-index caa4d0d..5691ea7 100644
+index caa4d0d..2abbc54 100644
 --- a/src/vendor/pg_ruleutils_19.c
 +++ b/src/vendor/pg_ruleutils_19.c
 @@ -54,6 +54,7 @@
@@ -489,10 +570,23 @@ index caa4d0d..5691ea7 100644
  		sortcoltype = exprType(sortexpr);
  		/* See whether operator is default < or > for datatype */
  		typentry = lookup_type_cache(sortcoltype,
-@@ -10885,6 +10897,16 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
+@@ -10885,6 +10897,29 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
  	Oid			opno = expr->opno;
  	List	   *args = expr->args;
  
++	if (pgduckdb_prism_deparsing() && pgduckdb_prism_integer_division(get_opcode(opno)))
++	{
++		const char *type = format_type_be(expr->opresulttype);
++
++		/* Division must use the result width chosen by PostgreSQL. */
++		appendStringInfoString(buf, "(CAST(");
++		get_rule_expr(linitial(args), context, true);
++		appendStringInfo(buf, " AS %s) // CAST(", type);
++		get_rule_expr(lsecond(args), context, true);
++		appendStringInfo(buf, " AS %s))", type);
++		return;
++	}
++
 +	if (pgduckdb_prism_finishes_numeric((Node *) expr) && get_opcode(opno) == F_NUMERIC_DIV)
 +	{
 +		appendStringInfoString(buf, "struct_pack(prism_dividend := ");
@@ -506,7 +600,7 @@ index caa4d0d..5691ea7 100644
  	if (!PRETTY_PAREN(context))
  		appendStringInfoChar(buf, '(');
  	if (list_length(args) == 2)
-@@ -10931,6 +10953,57 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
+@@ -10931,6 +10966,57 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
  	bool		use_variadic;
  	ListCell   *l;
  
@@ -564,7 +658,7 @@ index caa4d0d..5691ea7 100644
  	/*
  	 * If the function call came from an implicit coercion, then just show the
  	 * first argument --- unless caller wants to see implicit coercions.
-@@ -11015,10 +11088,56 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
+@@ -11015,10 +11101,56 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
  /*
   * get_agg_expr			- Parse back an Aggref node
   */
@@ -621,7 +715,7 @@ index caa4d0d..5691ea7 100644
  	get_agg_expr_helper(aggref, context, original_aggref, NULL, NULL,
  						false);
  }
-@@ -11652,6 +11771,33 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
+@@ -11652,6 +11784,33 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
  
  	extval = OidOutputFunctionCall(typoutput, constval->constvalue);
  
@@ -656,7 +750,7 @@ index caa4d0d..5691ea7 100644
  	{
  		case INT4OID:
 diff --git a/src/vendor/pg_ruleutils_18.c b/src/vendor/pg_ruleutils_18.c
-index abb9bf2..83aaea7 100644
+index abb9bf2..895bb3a 100644
 --- a/src/vendor/pg_ruleutils_18.c
 +++ b/src/vendor/pg_ruleutils_18.c
 @@ -54,6 +54,7 @@
@@ -710,10 +804,23 @@ index abb9bf2..83aaea7 100644
  		sortcoltype = exprType(sortexpr);
  		/* See whether operator is default < or > for datatype */
  		typentry = lookup_type_cache(sortcoltype,
-@@ -10791,6 +10803,16 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
+@@ -10791,6 +10803,29 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
  	Oid			opno = expr->opno;
  	List	   *args = expr->args;
  
++	if (pgduckdb_prism_deparsing() && pgduckdb_prism_integer_division(get_opcode(opno)))
++	{
++		const char *type = format_type_be(expr->opresulttype);
++
++		/* Division must use the result width chosen by PostgreSQL. */
++		appendStringInfoString(buf, "(CAST(");
++		get_rule_expr(linitial(args), context, true);
++		appendStringInfo(buf, " AS %s) // CAST(", type);
++		get_rule_expr(lsecond(args), context, true);
++		appendStringInfo(buf, " AS %s))", type);
++		return;
++	}
++
 +	if (pgduckdb_prism_finishes_numeric((Node *) expr) && get_opcode(opno) == F_NUMERIC_DIV)
 +	{
 +		appendStringInfoString(buf, "struct_pack(prism_dividend := ");
@@ -727,7 +834,7 @@ index abb9bf2..83aaea7 100644
  	if (!PRETTY_PAREN(context))
  		appendStringInfoChar(buf, '(');
  	if (list_length(args) == 2)
-@@ -10837,6 +10859,57 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
+@@ -10837,6 +10872,57 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
  	bool		use_variadic;
  	ListCell   *l;
  
@@ -785,7 +892,7 @@ index abb9bf2..83aaea7 100644
  	/*
  	 * If the function call came from an implicit coercion, then just show the
  	 * first argument --- unless caller wants to see implicit coercions.
-@@ -10921,10 +10994,56 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
+@@ -10921,10 +11007,56 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
  /*
   * get_agg_expr			- Parse back an Aggref node
   */
@@ -842,7 +949,7 @@ index abb9bf2..83aaea7 100644
  	get_agg_expr_helper(aggref, context, original_aggref, NULL, NULL,
  						false);
  }
-@@ -11552,6 +11671,33 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
+@@ -11552,6 +11684,33 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
  
  	extval = OidOutputFunctionCall(typoutput, constval->constvalue);
  

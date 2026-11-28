@@ -242,8 +242,12 @@ operator_supported(OpExpr *op)
     /* A user-defined operator can reuse the name of a built-in operator. */
     if (op->opno >= FirstNormalObjectId || !value_type(op->opresulttype))
         return false;
-    /* Division/power can change integer and numeric semantics. */
-    if (strcmp(get_opname(op->opno), "/") == 0 || function == F_NUMERIC_POWER)
+    /* The adapter translates bound integer division to DuckDB's // operator. */
+    if (strcmp(get_opname(op->opno), "/") == 0)
+        return integer_type(op->opresulttype) && list_length(op->args) == 2 &&
+            integer_type(exprType(linitial(op->args))) &&
+            integer_type(exprType(lsecond(op->args)));
+    if (function == F_NUMERIC_POWER)
         return false;
     if (op->opresulttype == BOOLOID)
     {
@@ -1990,7 +1994,7 @@ prism_route_init(void)
                              PGC_USERSET, GUC_UNIT_MS, NULL, assign_cost_parameter, NULL);
     DefineCustomStringVariable("prism.min_lsn", "Minimum WAL position for mirror execution.",
                                NULL, &prism_min_lsn_setting, "", PGC_USERSET, 0, check_min_lsn, assign_min_lsn, NULL);
-    executor_rendezvous = find_rendezvous_variable("pg_duckdb.prism_executor_v6");
+    executor_rendezvous = find_rendezvous_variable("pg_duckdb.prism_executor_v7");
     RegisterCustomScanMethods(&route_methods);
     previous_planner = planner_hook;
     planner_hook = plan_route;
