@@ -116,10 +116,10 @@ GRANT SELECT ON orders TO report_reader;
 tools/build-package.sh 18.7 "$PWD/results/ci/local-pg18.7"
 ```
 
-选择与 PostgreSQL 小版本及 CPU 架构对应的归档，将归档与校验文件置于同一目录。核对校验和，并在安装前停止目标实例。macOS 使用 `shasum -a 256 -c` 核对校验和。
+选择与 PostgreSQL 小版本及 CPU 架构对应的归档，将归档与校验文件置于同一目录。核对校验和，并在安装前停止目标实例。macOS 使用 `shasum -a 256 -c` 核对校验和。[GitHub Releases](https://github.com/yjhatfdu/pg_prism/releases)
 
 ```sh
-archive=pg_prism-0.1.9-dev-pg18.7-linux-amd64.tar.gz
+archive=pg_prism-0.1.9-pg18.7-linux-amd64.tar.gz
 sha256sum -c "$archive.sha256"
 tar -xzf "$archive"
 "./${archive%.tar.gz}/install.sh" /path/to/pg_config

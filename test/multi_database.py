@@ -31,7 +31,16 @@ def multi_database_test(node):
 
     def apply(database, change):
         lsn = node.pg("BEGIN; " + change + " COMMIT; SELECT pg_current_wal_flush_lsn();", database)
-        assert node.pg(f"SELECT prism.wait_until_applied('{lsn}', 10000);", database) == "t"
+        applied = node.pg(f"SELECT prism.wait_until_applied('{lsn}', 10000);", database)
+        if applied != "t":
+            status = node.pg(
+                "SELECT s.state, s.applied_lsn, s.decoded_lsn, s.source_wal_lsn, pg_current_wal_flush_lsn(), "
+                "a.wait_event_type, a.wait_event "
+                "FROM prism.status s LEFT JOIN pg_stat_activity a ON a.pid = s.worker_pid "
+                "WHERE s.source = 'orders'::regclass;",
+                database,
+            )
+            raise AssertionError(f"{database}: CDC did not reach {lsn}; worker status: {status}")
 
     def state(database):
         return node.pg(

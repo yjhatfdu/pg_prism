@@ -1,6 +1,6 @@
 # Changelog / 变更记录
 
-## Initial release (unreleased) / 首次发布（准备中）
+## 0.1.9 · Initial release / 首次正式发布
 
 - Register PostgreSQL Heap tables through SQL. Each database worker builds
   local DuckDB mirrors and applies committed changes from its logical slot.
