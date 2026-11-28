@@ -4,48 +4,12 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import os
 import re
-import signal
 import subprocess
 import tempfile
 
 from recovery import Node
 from smoke import config_path, wait_for
-
-
-def check_partial_wal_tail(node, database, worker_pid):
-    psql = [node.bindir / "psql", "-XAtq", "-vON_ERROR_STOP=1", *node.connection, "-d", database]
-    with subprocess.Popen(psql, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as writer:
-        os.kill(worker_pid, signal.SIGSTOP)
-        try:
-            committed = node.pg(
-                "UPDATE orders SET amount=amount+1 WHERE id=1; SELECT pg_current_wal_flush_lsn();",
-                database,
-            )
-            # Keep the writer transaction open so only full WAL pages flush.
-            writer.stdin.write(
-                "BEGIN; SELECT pg_logical_emit_message(true, 'prism-test', repeat('x', 65536), false);\n"
-            )
-            writer.stdin.flush()
-            record_end = writer.stdout.readline().strip()
-            assert record_end, "the test transaction did not write a WAL record"
-            wait_for(lambda: node.pg(
-                f"SELECT pg_current_wal_flush_lsn() > '{committed}'::pg_lsn "
-                f"AND pg_current_wal_flush_lsn() < '{record_end}'::pg_lsn;",
-                database,
-            ), "t", timeout=10)
-        finally:
-            os.kill(worker_pid, signal.SIGCONT)
-
-        result = node.pg(
-            f"SELECT prism.wait_until_applied('{committed}', 3000); "
-            "SELECT applied_lsn, decoded_lsn, source_wal_lsn, pg_current_wal_flush_lsn() "
-            "FROM prism.status WHERE source='orders'::regclass;",
-            database,
-        ).splitlines()
-        assert result[0] == "t", f"CDC did not apply {committed} with WAL ending inside {record_end}: {result}"
-        writer.communicate("ROLLBACK;\n", timeout=15)
 
 
 def multi_database_test(node):
@@ -98,12 +62,7 @@ def multi_database_test(node):
         node.initialize()
         config = node.data / "postgresql.conf"
         with config.open("a") as settings:
-            settings.write(
-                "prism.database = ''\n"
-                "autovacuum = off\n"
-                "wal_writer_delay = 10ms\n"
-                "wal_writer_flush_after = 0\n"
-            )
+            settings.write("prism.database = ''\n")
         node.start()
         node.pg("""
             CREATE EXTENSION pg_prism CASCADE;
@@ -245,11 +204,6 @@ def multi_database_test(node):
         assert node.log.read_text().count("pg_prism resumed mirror from") == resumes + 2
         print("CDC and routed totals after restart: postgres=55, Reporting East=820")
 
-        wait_ready(first, 1)
-        check_partial_wal_tail(node, first, int(state(first).split("|")[0]))
-        routed_total(first, 56)
-        routed_total(second, 820)
-        print("PASS: a partially flushed WAL record does not hold back an earlier commit")
     except Exception:
         if node.log.exists():
             print("\n".join(node.log.read_text().splitlines()[-40:]))

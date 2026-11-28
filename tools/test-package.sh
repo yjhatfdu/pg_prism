@@ -25,7 +25,7 @@ fi
 cat "$installer_log"
 "$package/install.sh" "$pg_config"
 
-for test_name in application explain cost_routing routing sql_activation multi_database; do
+for test_name in application explain cost_routing routing sql_activation multi_database partial_wal; do
     echo "==> test-$test_name"
     log="$logs/test-$test_name.log"
     if ! python3 "$repo/test/$test_name.py" --pg-bin "$pg_bin" >"$log" 2>&1; then
