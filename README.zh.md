@@ -2,13 +2,13 @@
 
 [English](README.md)
 
-pg_prism 为 PostgreSQL Heap 表维护本地 DuckDB 镜像。PostgreSQL 处理事务并保留权威数据，应用可以通过原有 PostgreSQL 连接，把符合条件的分析型 `SELECT` 路由到镜像。
+**pg_prism 为已有的 PostgreSQL Heap 表提供 DuckDB 列式分析。** 符合条件的报表沿用原 PostgreSQL 连接、表名和 SQL，业务事务直接读写原 Heap 表。
 
 每个登记了镜像的数据库由一个后台 worker 构建一致性 Heap 快照，并通过持久逻辑槽批量同步变更。同库镜像共用一个 DuckDB 实例和一个 loopback Quack 服务。物理备库重放镜像登记后，在本节点构建镜像。
 
 ## 安装
 
-预览版安装包面向 **PostgreSQL 18.7 和 19.0**、**DuckDB 2.0.1** 和应用 Prism 适配补丁的 **pg_duckdb 1.2.2**。两个模块共用一份私有 DuckDB 动态库，包中同时包含签名的 Quack 和 httpfs。CI 为 Darwin arm64、Linux amd64 和 Linux arm64 构建包。PostgreSQL 18 需要先设置 `wal_level = logical` 再登记镜像。[安装与平台验证](docs/install.zh.md#构建与安装) · [CI 包](docs/install.zh.md#构建与安装-ci-包)
+CI 使用 **PostgreSQL 18.7 和 19.0**、**DuckDB 2.0.1** 和应用 Prism 适配补丁的 **pg_duckdb 1.2.2** 构建并验收 pg_prism。安装包面向 Darwin arm64、Linux amd64 和 Linux arm64。两个 PG 模块共用一份私有 DuckDB 动态库，包中包含签名的 Quack 和 httpfs。PostgreSQL 18 需要先设置 `wal_level = logical` 再登记镜像。[安装](docs/install.zh.md#构建与安装) · [CI 包](docs/install.zh.md#构建与安装-ci-包)
 
 ## 快速开始
 
@@ -29,6 +29,23 @@ EXPLAIN (ANALYZE, COSTS OFF) SELECT sum(amount) FROM orders;
 
 走镜像的计划显示 `PrismMirrorScan` 和 `Execution: Shared DuckDB via pg_duckdb and Quack`。报表必须走镜像时，使用 `prism.require_mirror = on`。在 PostgreSQL 与镜像间按代价自动选路是试验性功能，默认 `off`，可在报表会话中执行 `SET prism.cost_based_routing = on` 开启。[查询路由](docs/query-routing.md)
 
+## 功能对比
+
+| 能力 | **pg_prism** | pg_duckdb<br>扫描 Heap | pg_duckdb<br>读取 Parquet | pg_ducklake | pg_mooncake | Citus Columnar | ClickHouse<br>+ ClickPipes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 保留原 Heap 表供业务读写 | **✓** | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ |
+| 报表沿用原 PostgreSQL 表名和 SQL | **✓** | ✓ | ✗ | ✗ | ✗ | ✓ | ✗ |
+| 自动将 Heap 变更同步到列式副本 | **✓** | ✗ | 需额外配置 | 需额外配置 | ✓ | ✗ | ✓ |
+| 无需单独部署分析数据库 | **✓** | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
+
+✓ 表示该方案支持，✗ 表示该用法缺少该能力。「需额外配置」表示要另接组件或数据管道。
+
+Prism 的 SQL 路由适用于符合条件的只读查询。pg_duckdb 扫描 Heap 时直接读取源表。Parquet 要另建导出管道以跟进源表变更，pg_ducklake 可通过 pg_duckpipe 同步。Citus 转换表存储后可沿用报表 SQL，转换后的列式表采用追加写入。[pg_duckdb 扫描 Heap](https://github.com/duckdb/pg_duckdb#querying-your-existing-postgresql-data) · [pg_duckdb 读 Parquet](https://github.com/duckdb/pg_duckdb#querying-external-data-your-first-data-lake-query) · [pg_ducklake](https://github.com/relytcloud/pg_ducklake#key-features) · [pg_duckpipe](https://github.com/relytcloud/pg_duckpipe) · [pg_mooncake](https://github.com/Mooncake-Labs/pg_mooncake#quick-start) · [Citus Columnar](https://docs.citusdata.com/en/v13.0/admin_guide/table_management.html#columnar-storage) · [ClickPipes](https://clickhouse.com/docs/integrations/clickpipes/postgres)
+
+- **按库启用。** 安装并预加载后，通过 SQL 登记表并在报表会话开启路由，PostgreSQL 自动启动 worker 和本地 DuckDB 实例。[快速开始](docs/quickstart.zh.md)
+- **提交后异步同步。** PostgreSQL 提交无需等待 DuckDB。启用逻辑解码可能增加 WAL 量，后台同步会占用 CPU 和 I/O。单写入端、空闲轮询间隔 10 ms 的抽测中，单行变更从提交到镜像可见的中位延迟为 **8–9 ms**。报表需要看到指定提交时，可等待对应的 WAL 位置。[CDC 延迟实测](docs/benchmark-plan.md#cdc-延迟抽测) · [提交后读取](docs/query-routing.md#提交后读取)
+- **直接在 DuckDB 列式存储上做扫描和聚合。** 5,000 万行 ClickBench 中，同样 26 条结果通过校验的查询，中位耗时合计为 Prism **3.45 秒**、DuckDB 直读 Parquet **5.96 秒**、PostgreSQL Heap **371.98 秒**。其中 Prism 使用本地 DuckDB 镜像文件。[ClickBench 实测](docs/benchmarks/clickbench.zh.md#查询性能)
+
 ## 支持范围
 
 - UTF-8 数据库中的持久化独立 Heap 表，源列类型和主键满足映射条件。支持整数、UUID 和字符串的单列及复合主键。
@@ -47,7 +64,7 @@ EXPLAIN (ANALYZE, COSTS OFF) SELECT sum(amount) FROM orders;
 | 主题 | 中文 | English |
 | --- | --- | --- |
 | 创建首张镜像并运行报表查询 | [快速开始](docs/quickstart.zh.md) | [Quick start](docs/quickstart.md) |
-| 构建、安装及升级 | [安装](docs/install.zh.md) | [Install](docs/install.md) |
+| 构建与安装 | [安装](docs/install.zh.md) | [Install](docs/install.md) |
 | 会话设置、提交后读取与执行计划 | [查询路由](docs/query-routing.md) | [Query routing](docs/query-routing.en.md) |
 | 监控、恢复与备库 | [镜像运维](docs/operations.md) | [Operations](docs/operations.en.md) |
 | 实验范围、复现命令与结果 | [基准实验](docs/benchmark-plan.md) | [Benchmark plan](docs/benchmark-plan.en.md) |
@@ -56,7 +73,7 @@ EXPLAIN (ANALYZE, COSTS OFF) SELECT sum(amount) FROM orders;
 | TPC-H 至 SF 3 | [实测结果](docs/benchmark-plan.md#sf-0113-实测) | [Benchmark results](docs/benchmark-plan.en.md#sf-01-1-and-3-results) |
 | ClickBench 与 TPC-H 试验性自动选路 | [逐条计时](docs/benchmarks/auto-routing.zh.md) | [Per-query timings](docs/benchmarks/auto-routing.en.md) |
 | 快照初始化性能 | [Scanner 实验](docs/initialization-postgres-experiment.md) | [Scanner experiment](docs/initialization-postgres-experiment.en.md) |
-| 架构与早期实验 | [预研记录](docs/mirror-upstream-notes.md) | [Research notes](docs/mirror-upstream-notes.en.md) |
+| 上游集成实验 | [集成实验](docs/mirror-upstream-notes.md) | [Research notes](docs/mirror-upstream-notes.en.md) |
 
 ## 项目
 

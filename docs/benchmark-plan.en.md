@@ -16,7 +16,7 @@ Verify results, routing, and cleanup at the smallest tier. Use runtime and peak 
 
 ## Environment and comparison
 
-The test host is an Apple M1 Max with 10 cores and 32 GiB RAM. It has source-built PostgreSQL 19.0 and the DuckDB 2.0.1 CLI. Use a build with the Quack dynamic port fix at `51efe0d` and wide table support. Record the actual binaries, build options, Git revision, and worktree status. Install through PGXS with the packaged Quack and httpfs extensions. [Installation](install.md)
+The reported runs used an Apple M1 Max with 10 cores and 32 GiB RAM, source-built PostgreSQL 19.0, and DuckDB 2.0.1. To reproduce the tests, install through PGXS with the packaged Quack and httpfs extensions. Record the binaries, build options, and source revision used for each run. [Installation](install.md)
 
 For each tier, both modes query the same database and Heap tables on one PostgreSQL 19.0 instance. Disable `duckdb.force_execution` for both modes. Use persistent connections with the same role, session settings, and SQL. Use UTF-8, C collation, and the same time zone and date style in both sessions. Run one query at a time. For PostgreSQL, record actual parallel worker counts under the native optimizer and default parallel settings. With the default `prism.duckdb_threads`, DuckDB chooses its thread count. The single-table runner accepts `--duckdb-threads` and records the worker's actual setting. Specify `--duckdb-threads 2` to reproduce the original thread budget. [Query routing](query-routing.en.md) · [DuckDB thread count](operations.en.md#duckdb-thread-count)
 
@@ -92,7 +92,7 @@ Use `--wide --rows 1000000` to retain the same row count and original three colu
 
 ## ClickBench
 
-Use upstream commit `b243c0a2064f26b0eaba19af089d1d3f7f25f964`. The tiers use `hits_0`, `hits_{0,20,40,60,80}`, `hits_{0,10,20,30,40,50,60,70,80,90}`, `hits_{0,2,4,…,98}`, or all shards `hits_{0..99}`. Each includes the previous tier. HTTP HEAD checks confirmed availability of all 100 objects. Compressed inputs for 10 shards, 50 shards, and the complete dataset total about 1.31 GiB, 6.74 GiB, and 13.73 GiB. Verify row counts against Parquet and the imported table. [ClickBench data downloads](https://github.com/ClickHouse/ClickBench/blob/b243c0a2064f26b0eaba19af089d1d3f7f25f964/README.md)
+Use upstream commit `b243c0a2064f26b0eaba19af089d1d3f7f25f964`. The tiers use `hits_0`, `hits_{0,20,40,60,80}`, `hits_{0,10,20,30,40,50,60,70,80,90}`, `hits_{0,2,4,…,98}`, or all shards `hits_{0..99}`. Each includes the previous tier. Compressed inputs for 10 shards, 50 shards, and the complete dataset total about 1.31 GiB, 6.74 GiB, and 13.73 GiB. Verify row counts against Parquet and the imported table. [ClickBench data downloads](https://github.com/ClickHouse/ClickBench/blob/b243c0a2064f26b0eaba19af089d1d3f7f25f964/README.md)
 
 Keep all 105 upstream columns. Both modes read the same Heap table. Map upstream `HitColor CHAR` to `VARCHAR(1)` after verifying the source values and keep the original PostgreSQL types for other columns. Append a stable `bigint` key with `shard_number * 1000000000::bigint + file_row_number + 1`. Check logical types, ranges, and date units in Parquet before loading. Stream one shard at a time from the DuckDB CLI into `psql COPY`. [PostgreSQL schema](https://github.com/ClickHouse/ClickBench/blob/b243c0a2064f26b0eaba19af089d1d3f7f25f964/postgresql/create.sql) · [Parquet row number parameter](https://duckdb.org/docs/2.0/data/parquet/overview#parameters)
 
@@ -108,9 +108,9 @@ python3 bench/clickbench.py --pg-bin "$PG_BIN" --duckdb "$DUCKDB" --shards 10 --
   --report results/benchmark/clickbench-10000000-threads10.json
 ```
 
-For 50 million rows, use `--shards 50 --max-gib 62`. The temporary-cluster budget includes Heap, indexes, WAL, mirrors, and query spills. The volume free space floor remains 64 GiB. Pass `--source-dir` to reuse downloaded shards between paths. Account for that directory in volume usage and remove it after both runs.
+For 50 million rows, use `--shards 50 --max-gib 62`. The temporary-cluster budget includes Heap, indexes, WAL, mirrors, and query spills. Pass `--source-dir` to reuse downloaded shards between paths. Account for that directory in volume usage and remove it after both runs.
 
-In the initial tier, 39 of 43 original queries used mirrors and 27 passed unmodified result validation. Four fell back to PostgreSQL. Eleven ordered queries returned different rows or ordering, and one used an unordered `LIMIT`. The median speedup across the 27 comparable queries was 15.0×. The temporary cluster was removed. These results predate the expression-routing changes in the later runs.
+In the initial tier, 39 of 43 original queries used mirrors and 27 passed unmodified result validation. Four fell back to PostgreSQL. Eleven ordered queries returned different rows or ordering, and one used an unordered `LIMIT`. The median speedup across the 27 comparable queries was 15.0×. These results predate the expression-routing changes in the later runs.
 
 ### DuckDB directly over Parquet
 
@@ -149,7 +149,7 @@ With PostgreSQL 19.0 and DuckDB 2.0.1, all 43 original statements used mirrors a
 | 10,000,000 | 48.02 s | 0.860 s | 1.684 s |
 | 50,000,000 | 371.98 s | 3.452 s | 5.962 s |
 
-At 50 million rows, COPY took 770.75 seconds and the mirrors took 300.96 seconds from registration to ready. Observed temporary-cluster usage peaked at 51.89 GiB. Shared Parquet shards added 6.74 GiB. Time Machine ran and created APFS snapshots during the run. Absolute timings include that host load. Shards, clusters, and temporary builds were removed.
+At 50 million rows, COPY took 770.75 seconds and the mirrors took 300.96 seconds from registration to ready. Observed temporary-cluster usage peaked at 51.89 GiB. Shared Parquet shards added 6.74 GiB.
 
 ## TPC-H
 
@@ -190,9 +190,7 @@ All three scales used source-built PostgreSQL 19.0 and Prism with ten DuckDB thr
 | 1 | 6,001,215 | 9.815 s | 0.475 s | 20.67× | 3.63 GiB |
 | 3 | 17,996,609 | 27.382 s | 0.880 s | 31.11× | 8.82 GiB |
 
-At SF 3, PostgreSQL tables and indexes occupied 5.47 GiB and DuckDB mirrors 1.58 GiB. COPY took 1,125.06 seconds across all tables. Mirrors reached ready in 42.55 seconds after registration. Q17 returned a non-null exact result and Q22 seven rows, both matching PostgreSQL. Q11 returned zero rows on both paths with the fixed SF 3 parameters. Time Machine ran on the host during testing.
-
-Raw JSON reports are in the local `results/benchmark/` directory as `tpch-sf0.1-threads10.json`, `tpch-sf1-threads10.json`, and `tpch-sf3-threads10.json`. CSV files, PostgreSQL clusters, and DuckDB mirrors were removed for all three scales.
+At SF 3, PostgreSQL tables and indexes occupied 5.47 GiB and DuckDB mirrors 1.58 GiB. COPY took 1,125.06 seconds across all tables. Mirrors reached ready in 42.55 seconds after registration. Q17 returned a non-null exact result and Q22 seven rows, both matching PostgreSQL. Q11 returned zero rows on both paths with the fixed SF 3 parameters.
 
 ## Experimental automatic routing
 
@@ -210,11 +208,21 @@ The microbenchmark used DuckDB 2.0.1 with two threads on an Apple M1 Max. An in-
 
 The table reports medians. In a follow-up using chunked division, the 100,000-group workload took 16.500 ms with `SUM/COUNT` and 17.034 ms with `prism_pg_avg`. Current routing uses `SUM/COUNT` with exact division. [AVG execution semantics](query-routing.en.md#pg_duckdb-integration)
 
+## CDC latency sample
+
+This development run used one mirror on macOS arm64. PostgreSQL 19.0 and DuckDB 2.0.1 ran on the same host. The initial mirror had 100,000 rows and two `BIGINT` columns. A single writer committed sequentially without concurrent analytic queries. Each cell is the median of 12 trials, timed from PostgreSQL commit return until `prism.status.applied_lsn` covered the write. The run used default immediate flush at WAL end, `flush_ms = 20`, and `batch_rows = 10000`.
+
+| Changed rows per PostgreSQL transaction | Idle WAL polling interval | INSERT | UPDATE | DELETE |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 100 ms | 73 ms | 41 ms | 66 ms |
+| 1 | 10 ms | 9 ms | 8 ms | 9 ms |
+| 10000 | 10 ms | 18 ms | 30 ms | 15 ms |
+
 ## Disk budget and cleanup
 
-During preparation, `df -h` showed the repository and `/tmp` on the same APFS data volume with about 144 GiB available. Start with **32 GiB per tier and 64 GiB free on the volume**. Include PGDATA, Heap and indexes, PostgreSQL WAL, DuckDB files and WAL, input, and temporary files. Monitor downloads, imports, mirror initialization, and timing. Stop and clean up if a threshold is reached. Use the observed peaks of smaller tiers to decide whether to scale.
+The single-table, ClickBench, and TPC-H runners use `--max-gib` for the per-tier allocation budget (default 32 GiB) and `--min-free-gib` for the minimum free space on the volume (default 64 GiB). Include PGDATA, Heap and indexes, PostgreSQL WAL, DuckDB files and WAL, input, and temporary files when budgeting. Use the observed peaks of smaller tiers to decide whether to scale.
 
 1. Create a separate directory for each tier. Put PGDATA, sockets, the default `<PGDATA>.pg_prism`, input, DuckDB temporary files, and logs within it. Reuse installed binaries and extensions. If the TPC-H generator needs to install `tpch`, use that tier's `extension_directory`.
 2. Record peak directory usage with `du` and sampled allocation. Use `pg_total_relation_size()` for Heap and indexes, and `prism.disk_usage` and `prism.table_disk_usage` for DuckDB files and per-table estimates. Keep results, plans, versions, input provenance, actual row counts, and error summaries outside the tier directory.
 3. Close clients and stop the cluster with `pg_ctl -D <PGDATA> -m fast -w stop`. Verify that the directory's postmaster and workers exited, then remove the directory. Use the same cleanup on success, failure, interruption, and budget overflow.
-4. Confirm the temporary path is gone. Record `df` before and after cleanup. Report sampled directory usage and the change in APFS volume availability separately. Verify cleanup before beginning another tier.
+4. Confirm the temporary directory is gone before starting another tier.

@@ -63,9 +63,9 @@ The PostgreSQL table and indexes for the 10 million row wide tier occupied **2.7
 
 ![DuckDB mirror file overhead relative to the PostgreSQL table and indexes for all five 10-thread tiers](figures/single-table/storage-en.png)
 
-In Figure 4, the PostgreSQL table and indexes form the denominator. **DuckDB files** sums the logical lengths of the main file, DuckDB WAL, and temporary files once the mirror was ready. **DuckDB allocated** uses the filesystem's allocated block count. **Combined** adds the PostgreSQL table and indexes to the logical DuckDB file size. **Peak scratch** also includes PostgreSQL WAL, cluster metadata, and import temporary files. It is the largest sample recorded at two second intervals and stage boundaries. Every temporary cluster was shut down and removed.
+In Figure 4, the PostgreSQL table and indexes form the denominator. **DuckDB files** sums the logical lengths of the main file, DuckDB WAL, and temporary files once the mirror was ready. **DuckDB allocated** uses the filesystem's allocated block count. **Combined** adds the PostgreSQL table and indexes to the logical DuckDB file size. **Peak scratch** also includes PostgreSQL WAL, cluster metadata, and import temporary files. It is the largest sample recorded at two second intervals and stage boundaries.
 
-## Method and raw results
+## Method and reproduction
 
 Reproduction commands are in the [benchmark guide](../benchmark-plan.en.md#synthetic-single-table).
 
@@ -73,11 +73,13 @@ The host was an Apple M1 Max with 10 logical cores and 32 GiB of RAM. It ran sou
 
 Each tier used a dedicated temporary cluster. Two persistent connections to the same logical database ran native PG and strict Prism routing. Each query passed route and row-by-row result checks, followed by two warmups per engine and seven alternating pairs. Client latency covers the interval from sending the SQL to `psql` receiving the full result. The measured workload uses synthetic data, one query at a time, and a naturally warmed cache. Representative native PG aggregation profiles show two parallel workers.
 
-The [single table benchmark runner](../../bench/single_table.py) supports `--wide` and `--duckdb-threads`. The following JSON files in the local `results/benchmark/` directory contain the SQL, individual samples, plans, build identifiers, and cleanup status.
+The runner supports `--wide` and `--duckdb-threads`. Set `--report` to save the SQL, samples, plans, and build identifiers as JSON. The following parameters select each tier. [Single-table runner](../../bench/single_table.py)
 
-- 1M rows, 3 columns, 2 threads (`single-table-1000000.json`)
-- 1M rows / 3 columns, 10 threads (`single-table-1000000-threads10.json`)
-- 10M rows / 3 columns, 10 threads (`single-table-10000000-threads10.json`)
-- 100M rows / 3 columns, 10 threads (`single-table-100000000-threads10.json`)
-- 1M rows / 35 columns, 10 threads (`single-table-1000000-wide-threads10.json`)
-- 10M rows / 35 columns, 10 threads (`single-table-10000000-wide-threads10.json`)
+| Rows | Columns | DuckDB threads | Runner parameters |
+| ---: | ---: | ---: | --- |
+| 1M | 3 | 2 | `--rows 1000000 --duckdb-threads 2` |
+| 1M | 3 | 10 | `--rows 1000000 --duckdb-threads 10` |
+| 10M | 3 | 10 | `--rows 10000000 --duckdb-threads 10` |
+| 100M | 3 | 10 | `--rows 100000000 --duckdb-threads 10` |
+| 1M | 35 | 10 | `--rows 1000000 --wide --duckdb-threads 10` |
+| 10M | 35 | 10 | `--rows 10000000 --wide --duckdb-threads 10` |

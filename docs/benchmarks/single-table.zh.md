@@ -63,9 +63,9 @@
 
 ![各档 DuckDB 镜像文件相对 PG 表和索引的额外占用比例](figures/single-table/storage-zh.png)
 
-图 4 以 PG 表和索引为分母。**DuckDB 文件**是镜像就绪时主文件、DuckDB WAL 和临时文件逻辑长度之和。**DuckDB 已分配**取文件系统报告的镜像已分配块。**合计**是 PG 表和索引加 DuckDB 文件逻辑长度。**临时目录峰值**另计入 PG WAL、集群元数据和导入临时文件，按每两秒及阶段切换处的样本取最大值。所有临时集群均已停库并清理。
+图 4 以 PG 表和索引为分母。**DuckDB 文件**是镜像就绪时主文件、DuckDB WAL 和临时文件逻辑长度之和。**DuckDB 已分配**取文件系统报告的镜像已分配块。**合计**是 PG 表和索引加 DuckDB 文件逻辑长度。**临时目录峰值**另计入 PG WAL、集群元数据和导入临时文件，按每两秒及阶段切换处的样本取最大值。
 
-## 测试方法与原始记录
+## 测试方法与复现
 
 复现命令见[基准实验指南](../benchmark-plan.md#合成单表)。
 
@@ -73,11 +73,13 @@
 
 每档使用独立临时集群，在同一个逻辑库用两条持续连接分别执行原生 PG 和严格 Prism 路由。每条查询先校验路由和逐行结果，两端各预热两次，再交替采集七对样本。客户端计时覆盖从发送普通 SQL 到 `psql` 读完结果。采样条件为合成数据、单查询串行提交和自然缓存。代表性的原生 PG 聚合 profile 启用了 2 个并行 worker。
 
-[单表运行脚本](../../bench/single_table.py)支持 `--wide` 和 `--duckdb-threads`。本地 `results/benchmark/` 下的 JSON 保留每条 SQL、原始耗时、执行计划、构建标识和清理状态。
+脚本支持 `--wide` 和 `--duckdb-threads`。通过 `--report` 指定 JSON 路径，保存 SQL、计时样本、执行计划和构建标识。下表列出复现各档所需的参数。[单表运行脚本](../../bench/single_table.py)
 
-- 100 万行 3 列 2 线程 (`single-table-1000000.json`)
-- 100 万行 3 列 10 线程 (`single-table-1000000-threads10.json`)
-- 1,000 万行 3 列 10 线程 (`single-table-10000000-threads10.json`)
-- 1 亿行 3 列 10 线程 (`single-table-100000000-threads10.json`)
-- 100 万行 35 列 10 线程 (`single-table-1000000-wide-threads10.json`)
-- 1,000 万行 35 列 10 线程 (`single-table-10000000-wide-threads10.json`)
+| 行数 | 列数 | DuckDB 线程 | 脚本参数 |
+| ---: | ---: | ---: | --- |
+| 100 万 | 3 | 2 | `--rows 1000000 --duckdb-threads 2` |
+| 100 万 | 3 | 10 | `--rows 1000000 --duckdb-threads 10` |
+| 1,000 万 | 3 | 10 | `--rows 10000000 --duckdb-threads 10` |
+| 1 亿 | 3 | 10 | `--rows 100000000 --duckdb-threads 10` |
+| 100 万 | 35 | 10 | `--rows 1000000 --wide --duckdb-threads 10` |
+| 1,000 万 | 35 | 10 | `--rows 10000000 --wide --duckdb-threads 10` |

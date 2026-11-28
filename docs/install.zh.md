@@ -13,7 +13,7 @@ make -j4
 make install
 ```
 
-也可以用 `export PGXS=/path/to/pgxs.mk` 选择目标安装。`make install` 需要 PostgreSQL 安装目录的写权限。升级现有安装前先停止 PostgreSQL。
+也可以用 `export PGXS=/path/to/pgxs.mk` 选择目标安装。`make install` 需要 PostgreSQL 安装目录的写权限。
 
 `make download-deps` 需要 curl、gzip 和 `shasum`，可以在没有 PostgreSQL 或编译器的机器上执行。它把固定版本的 pg_duckdb 和 DuckDB 源码、DuckDB 2.0.1 动态库、Quack 和 httpfs 签名文件缓存到 `.prism-deps/`。构建时校验依赖、自动应用 Prism 补丁，并编译两个 PG 模块。两个模块共享 `$(pg_config --pkglibdir)/pg_prism/` 里的 DuckDB 动态库，签名扩展安装到 `$(pg_config --sharedir)/extension/pg_prism/`。
 
@@ -74,7 +74,7 @@ esac
 
 ### 通过 SQL 按库启用
 
-将 `prism.database` 和 `prism.databases` 留空即可使用自动启用模式。以超级用户连接到目标 UTF-8 数据库，注册源表。
+以超级用户连接到目标 UTF-8 数据库，注册源表。
 
 ```sql
 CREATE EXTENSION pg_prism CASCADE;
@@ -86,13 +86,9 @@ SELECT source, state, reason FROM prism.status;
 
 默认情况下，Quack 绑定 loopback 地址时由操作系统分配 TCP 端口。worker 通过 PostgreSQL 共享内存向本库的 backend 发布实际端点，并在服务端日志记录地址。worker 重启时端点可能变化。
 
-镜像目录默认为 PGDATA 旁的 `<PGDATA>.pg_prism`，使 DuckDB 文件位于 PostgreSQL 基础备份范围之外。PostgreSQL 服务账号需要有该目录的写权限，或能在 PGDATA 的父目录创建目录。使用专用磁盘或已有镜像时，可将 `prism.directory` 设为 PGDATA 外已有可写目录的绝对路径。
+镜像目录默认为 PGDATA 旁的 `<PGDATA>.pg_prism`，使 DuckDB 文件位于 PostgreSQL 基础备份范围之外。PostgreSQL 服务账号需要有该目录的写权限，或能在 PGDATA 的父目录创建目录。使用专用磁盘时，可将 `prism.directory` 设为 PGDATA 外已有可写目录的绝对路径。
 
 为每个有活跃镜像的数据库在 `max_replication_slots` 中预留一个逻辑槽。在 `max_worker_processes` 中为每个启用的数据库预留一个进程，并为实例 launcher 另预留一个，同时考虑 PostgreSQL 的其他后台任务。
-
-### 可选的固定数据库列表
-
-现有部署可用 `prism.database` 指定一个数据库，或用 `prism.databases` 指定按顺序排列的逗号分隔列表。列表中含空格或逗号的库名须用双引号括起。默认 `prism.quack_port = 0` 使各 worker 自动分配端口。非零值会按列表顺序分配连续端口。同一主机有多个采用此配置的实例时，需分别预留端口。列表和端口配置在 PostgreSQL 启动时生效。
 
 ### 报表角色
 
@@ -107,22 +103,6 @@ GRANT SELECT ON orders TO report_reader;
 在 PostgreSQL 配置中设置 `duckdb.postgres_role = 'prism_analytics'`，然后重启使其生效。需要等待 WAL 水位的角色还需拥有 `prism` schema 的 `USAGE` 权限和函数 `prism.wait_until_applied(pg_lsn, integer)` 的 `EXECUTE` 权限。会话接入方式见[查询路由与应用接入](query-routing.md)。
 
 按代价自动选路是默认关闭的试验性选项。报表连接先启用 Prism 查询路由，再显式开启此选项。[按代价选择执行路径](query-routing.md#按代价选择执行路径试验性)
-
-## 升级现有实例
-
-停止 PostgreSQL，再安装新版本的 pg_prism、配套 pg_duckdb 适配模块和随附扩展。物理备库也要同步更新。如需从固定配置迁移到 SQL 自动启用，本次部署时移除 `prism.database` 和 `prism.databases`。各节点沿用原 `prism.directory` 可复用兼容的镜像和槽。
-
-升级到扩展表达式下推时，用当前适配补丁重新构建 pg_duckdb。精确数值转换及结果回传依赖配套的适配器。
-
-二进制发布版本记录在归档名和构建清单中。SQL 扩展版本已是 `0.1.8` 的库只需更新二进制并重启 PostgreSQL。用新二进制启动后，在 SQL 扩展版本早于 `0.1.8` 的每个可写库中执行升级。
-
-```sql
-ALTER EXTENSION pg_prism UPDATE TO '0.1.8';
-```
-
-升级会保留已有的镜像登记，并记录自动发现所需的启用信息。物理备库通过 WAL 重放接收扩展升级和启用信息。早于 0.1.5 格式的本地镜像会重建一次。
-
-通过 `pg_available_extensions` 确认 PostgreSQL 能看到扩展的安装文件。镜像一直未就绪时，检查 `prism.node_status` 和 PostgreSQL 日志。[镜像运维](operations.md)
 
 ## 构建与安装 CI 包
 
@@ -145,12 +125,8 @@ tar -xzf "$archive"
 "./${archive%.tar.gz}/install.sh" /path/to/pg_config
 ```
 
-使用有权写入两个 PostgreSQL 安装目录的账户。安装器会检查 PostgreSQL 版本、平台、运行库和包内文件的校验和。安装过程中遇到错误会从临时备份恢复已替换的文件。若需要在成功安装后回滚，请保留之前的兼容安装包或安装文件备份。
+使用有权写入两个 PostgreSQL 安装目录的账户。安装器会检查 PostgreSQL 版本、平台、运行库和包内文件的校验和。安装失败时，安装器从临时备份恢复已替换的文件。
 
 两个 PostgreSQL 模块通过相对路径加载 `$(pg_config --pkglibdir)/pg_prism/` 中同一份 DuckDB 2.0.1 动态库。父目录中已有的 DuckDB 文件会保留。macOS 适配器静态链接 LZ4，Linux 使用宿主系统的 LZ4 和 C++ 运行库。Quack 和 httpfs 安装到 `$(pg_config --sharedir)/extension/pg_prism/`。构建时校验对应平台官方文件的哈希，DuckDB 加载时检查签名。
 
-## GitHub 发布准备
-
-标签构建要求检出目录干净，并且标签与 `v<VERSION>` 一致。发布预览版时，使用该标签对应 CI 矩阵验收通过的归档及校验文件。包内的 `BUILD-MANIFEST.txt` 记录各组件版本、源码提交、上游二进制校验和及最低平台要求。[变更记录](../CHANGELOG.md) · [第三方许可声明](../THIRD_PARTY_NOTICES.md)
-
-发布前在 GitHub 仓库中启用私下漏洞报告，并确认 Security 页签提供报告入口。[安全政策](../SECURITY.md) · [GitHub 私下漏洞报告](https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/configuring-private-vulnerability-reporting-for-a-repository)
+包内的 `BUILD-MANIFEST.txt` 记录各组件版本、源码提交、上游二进制校验和及最低平台要求。[第三方许可声明](../THIRD_PARTY_NOTICES.md)

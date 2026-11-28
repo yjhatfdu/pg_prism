@@ -2,7 +2,7 @@
 
 2026-11-27 · [中文版](clickbench.zh.md)
 
-At **50 million rows**, the same 26 queries totaled **371.98 seconds** on PostgreSQL Heap, **3.452 seconds** on Prism, and **5.962 seconds** on DuckDB over Parquet, using the sum of per-query medians. All **43 original queries** executed through Prism at both 10 million and 50 million rows. Time Machine was running during the 50-million-row PG and Prism timing runs.
+At **50 million rows**, the same 26 queries totaled **371.98 seconds** on PostgreSQL Heap, **3.452 seconds** on Prism, and **5.962 seconds** on DuckDB over Parquet, using the sum of per-query medians. All **43 original queries** executed through Prism at both 10 million and 50 million rows.
 
 ## Query performance
 
@@ -49,7 +49,7 @@ After the Heap row count check, Prism registers the mirror. A worker scans a con
 
 ![Parquet, Heap and indexes, and mirror sizes alongside COPY and mirror readiness times at both data sizes](figures/clickbench/loading-storage.en.png)
 
-Figure 2. Mirror size is the sum of the logical lengths of its database, WAL, and temporary files at readiness. The PG experiment peak uses sampled allocated blocks from the cluster, mirror, current input shard, WAL, and spills. The shared 50-million-row input took another 6.74 GiB. The experiment's shards, clusters, mirrors, and temporary build were removed. The Time Machine run created an APFS snapshot that can retain blocks from deleted files.
+Figure 2. Mirror size is the sum of the logical lengths of its database, WAL, and temporary files at readiness. The PG experiment peak uses sampled allocated blocks from the cluster, mirror, current input shard, WAL, and spills. The shared 50-million-row input took another 6.74 GiB.
 
 ## Concurrency at 10 million rows
 
@@ -78,11 +78,11 @@ Clients cycled through the seven queries from staggered starting points. Q18, Q2
 
 Figure 3. For this mix, Prism reached peak throughput at 8 clients and DuckDB over Parquet at 4. Both paths returned correct results at 16 clients, with P95 rising to 7.69 and 13.15 seconds. These observations cover 10 million rows, this query mix, and a 30-second submission window per level.
 
-## Environment, reproduction, and raw records
+## Environment and reproduction
 
-The host was an Apple M1 Max with 10 CPU cores and 32 GiB of memory. The software was source-built PostgreSQL 19.0, pg_duckdb 1.2.2, DuckDB 2.0.1, and Prism 0.1.8. The two sizes used identical PG module binaries built from the `ff6049c` working tree with the routing changes applied. PG used C collation, UTC, 128 MiB of shared buffers, 4 MiB of `work_mem`, and up to two parallel workers per Gather. Each path reused a persistent connection, verified query results, warmed up twice, and took three timing samples. PG and Prism alternated timing runs within one disposable cluster. Direct Parquet timing ran separately. Runs used the natural cache state and client timings through receipt of results.
+The host was an Apple M1 Max with 10 CPU cores and 32 GiB of memory. The software was source-built PostgreSQL 19.0, pg_duckdb 1.2.2, and DuckDB 2.0.1. Both runs used the same pg_prism development build from the `ff6049c` working tree with the routing changes applied. PG used C collation, UTC, 128 MiB of shared buffers, 4 MiB of `work_mem`, and up to two parallel workers per Gather. Each path reused a persistent connection, verified query results, warmed up twice, and took three timing samples. PG and Prism alternated timing runs within one disposable cluster. Direct Parquet timing ran separately. Runs used the natural cache state and client timings through receipt of results.
 
-The [benchmark plan](../benchmark-plan.en.md#clickbench) documents commands and disk budgets. The runners are [PG / Prism](../../bench/clickbench.py), [DuckDB over Parquet](../../bench/clickbench_parquet.py), and [concurrency](../../bench/clickbench_concurrency.py). The raw files in the local `results/benchmark/` directory retain query text, individual samples, result fingerprints, build identifiers, and cleanup status.
+The runners save query text, samples, result fingerprints, and build identifiers to the JSON path specified with `--report`. [Reproduction commands and disk budgets](../benchmark-plan.en.md#clickbench)
 
 | Run | JSON files |
 | --- | --- |

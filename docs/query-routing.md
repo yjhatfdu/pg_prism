@@ -25,13 +25,13 @@ SET prism.cost_based_routing = on;
 EXPLAIN SELECT sum(amount) FROM orders;
 ```
 
-自动选路需要 `prism.enabled = on`。`prism.require_mirror = on` 优先于代价比较。运行 `RESET prism.cost_based_routing` 可恢复会话继承的设置，也可显式设为 `off` 以恢复优先镜像。代价模型来自本机测量，实际选路可能随数据规模、分布和硬件变化。
+自动选路需要 `prism.enabled = on`。`prism.require_mirror = on` 优先于代价比较。运行 `RESET prism.cost_based_routing` 可恢复会话继承的设置，也可显式设为 `off` 以恢复优先镜像。代价模型按基准测试校准，实际选路可能随数据规模、分布和硬件变化。
 
 对基础表和已展开到同一层的关系，Prism 在 PostgreSQL 选择最终路径时加入镜像候选。对派生聚合、CTE 和带子计划的查询，Prism 先取得完整的原生计划，再比较整条 SQL 的镜像估算与原生代价。镜像胜出时复用严格镜像模式的 SQL 转换、结果处理和原生回退计划。顶层窗口和集合运算在自动模式下仍由 PG 执行。
 
 镜像成本按投影、过滤和 JOIN 涉及的列估算逻辑扫描字节，再计入 2,048 行向量、算子工作及传回 PG 的结果行数和宽度。整条查询估算把每次源表引用分别计入，使用 PG 计划各层的行数估计聚合和 JOIN 工作。DuckDB 可以对相关子查询去相关，因此估算把每个子计划计入一次。模型按保留行数估算有界 Top-N，并考虑字符串匹配和跨表成员判断。列段按全扫估算，实际执行可利用镜像中的压缩和行组裁剪。[DuckDB 向量执行](https://duckdb.org/docs/2.0/internals/vector) · [子查询去相关](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql#performance) · [DuckDB 行组裁剪](https://duckdb.org/docs/2.0/guides/performance/indexing#zonemaps)
 
-默认用 `prism.cost_pg_units_per_ms = 1000` 换算 PG 代价。新 backend 用 `prism.cost_cold_startup_ms = 70`，首次镜像访问后用 `prism.cost_warm_startup_ms = 4`。这些值取自本机单表基准，可按部署环境调整。模型在镜像代价上加 15% 余量。`EXPLAIN` 对选中的镜像显示估算方式（`Upper paths` 或 `Whole query`）、预计扫描逻辑字节、镜像耗时和原生总代价。[自动选路实测](benchmarks/auto-routing.zh.md) · [PG 成本单位](https://www.postgresql.org/docs/19/runtime-config-query.html#RUNTIME-CONFIG-QUERY-CONSTANTS)
+默认用 `prism.cost_pg_units_per_ms = 1000` 换算 PG 代价。新 backend 用 `prism.cost_cold_startup_ms = 70`，首次镜像访问后用 `prism.cost_warm_startup_ms = 4`。这些值取自单表基准，可按部署环境调整。模型在镜像代价上加 15% 余量。`EXPLAIN` 对选中的镜像显示估算方式（`Upper paths` 或 `Whole query`）、预计扫描逻辑字节、镜像耗时和原生总代价。[自动选路实测](benchmarks/auto-routing.zh.md) · [PG 成本单位](https://www.postgresql.org/docs/19/runtime-config-query.html#RUNTIME-CONFIG-QUERY-CONSTANTS)
 
 如果原生计划的无关联标量 `InitPlan` 通过参数化索引扫描反复访问 Heap，Prism 会按 Nest Loop 外侧行数乘以内侧索引扫描行数，估算主计划和此类 `InitPlan` 的回表行数。`Index Only Scan` 和 `Memoize` 不计入。会话参数 `prism.cost_pg_index_heap_tuple_us` 默认每行 `0.35` 微秒，设为 `0` 可关闭这项校准。Prism 将估算回表耗时换算为 PG 代价单位，取它与原生总代价中较大的值进行比较。镜像胜出时，`EXPLAIN` 额外显示 `Native comparison cost` 和 `Estimated repeated heap tuples`。[TPC-H Q11 校准实测](benchmarks/auto-routing.zh.md#q11-的-initplan-成本校准)
 
@@ -76,7 +76,7 @@ EXPLAIN (ANALYZE, FORMAT JSON) SELECT sum(amount) FROM orders WHERE id >= 10;
 
 普通角色需要原 PG 表或列的 `SELECT` 权限，以及 `duckdb.postgres_role` 对应角色的成员资格。启用 RLS 的表由 PG 执行策略。调用 `prism.wait_until_applied()` 的角色另需 `prism` schema 的 `USAGE` 和函数的 `EXECUTE`。
 
-允许回退时，首行返回之前出现远端错误会执行保留的原生计划。如果已返回部分镜像行，后续远端错误直接报告，查询不会混合两条执行路径的结果。只允许镜像时，启动阶段的失败通过 `55000` 返回，部分结果后的连接失败通过 `08006` 返回。应用按报表的幂等性和新鲜度要求决定是否重新执行。
+优先使用镜像时，如果镜像不可用，或远端执行在返回首行前失败，Prism 可以回退到原生计划。严格镜像模式遇到这些情况会返回 `55000`。返回部分结果后远端执行失败，两种模式都报告 `08006`。整数除法错误在两种模式下都保留 PostgreSQL SQLSTATE。应用按报表的幂等性和新鲜度要求决定是否重试。
 
 ## pg_duckdb 衔接
 

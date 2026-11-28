@@ -4,11 +4,11 @@
 
 ## Enable and disable a database
 
-After PostgreSQL starts with the extensions preloaded, run `CREATE EXTENSION pg_prism CASCADE` in the target database and register a table with `prism.create_mirror(regclass)`. In automatic mode, the database worker starts asynchronously once the first registration commits. Rolling back a registration cancels activation. Use the same SQL to activate more databases online. [SQL activation and defaults](install.md#activate-databases-through-sql)
+After PostgreSQL starts with the extensions preloaded, run `CREATE EXTENSION pg_prism CASCADE` in the target database and register a table with `prism.create_mirror(regclass)`. The database worker starts asynchronously once the first registration commits. Rolling back a registration cancels activation. Use the same SQL to activate more databases online. [SQL activation and defaults](install.md#activate-databases-through-sql)
 
 All mirrors in one database share a worker, a DuckDB file named `prism_<database OID>.duckdb`, and a Quack listener with an automatically assigned port. Registrations, logical slots, applied WAL positions, rebuild requests, and status views are scoped to their database.
 
-When the last mirror is deregistered, the worker releases its logical slot and waits for further registrations. `DROP EXTENSION pg_prism` waits for any active mirror metadata transaction in that database. In automatic mode, committing the drop stops the worker and retains the local mirror file. Before dropping a database, you can drop the extension and check `pg_replication_slots` for slot release.
+When the last mirror is deregistered, the worker releases its logical slot and waits for further registrations. `DROP EXTENSION pg_prism` waits for any active mirror metadata transaction in that database. For a database activated through SQL, committing the drop stops the worker and retains the local mirror file. Before dropping a database, you can drop the extension and check `pg_replication_slots` for slot release.
 
 Automatic database activation manages the mirror worker lifecycle. Cost-based query routing is a separate experimental session option, and `prism.cost_based_routing` defaults to `off`. [Query routing](query-routing.en.md)
 
@@ -59,7 +59,7 @@ ORDER BY checkpointed_data_bytes DESC NULLS LAST;
 
 ## Restore and rebuild
 
-Mirror sources are stored as `regclass`. A normal `pg_dump` includes registrations whose source tables still exist through the extension configuration table. `pg_restore` resolves source names to OIDs in the target database. When the target has preloaded the extensions and uses automatic activation, restoring the registrations starts a worker, creates a local slot, and builds the DuckDB mirrors. Instances using a fixed list start workers according to `prism.database` or `prism.databases`. [Install and upgrade](install.md#upgrade-an-existing-instance)
+Mirror sources are stored as `regclass`. A normal `pg_dump` includes registrations whose source tables still exist through the extension configuration table. `pg_restore` resolves source names to OIDs in the target database. With the extensions preloaded, restoring the registrations starts a worker, creates a local slot, and builds the DuckDB mirrors. [Enable pg_prism in PostgreSQL](install.md#enable-in-postgresql)
 
 `prism.rebuild_mirror(regclass)` rebuilds the specified mirror on this node using the existing slot and Quack listener. Query the rebuilt mirror once `state = 'ready'` and `rebuild_pending = false`.
 
@@ -113,8 +113,6 @@ Changes are grouped by source table OID and primary key, keeping the final state
 
 The worker binds source tables by PostgreSQL OID. The mirror tables are named `prism_mirror.r_<oid>`. `prism.create_mirror(regclass)` validates and registers the table. The worker takes column names, types, `NOT NULL` constraints, and the primary key from the PostgreSQL catalog, scans the Heap under a PostgreSQL snapshot, and loads rows through the DuckDB Appender. The mirror allocates columns according to the source definition and uses the PostgreSQL Heap limit. A regular PG 19 table supports up to 1,600 columns, subject to the maximum tuple size. [PostgreSQL 19 limits](https://www.postgresql.org/docs/19/limits.html) · [Wide table regression](../test/wide_tables.py)
 
-Existing mirrors with up to 64 columns retain their previous schema fingerprints and can reuse existing files and slots after upgrade.
-
 Sources use the default replica identity and a non-deferrable primary key. Supported key types include `smallint`, `integer`, `bigint`, `text`, `varchar`, and `uuid`. They can be mixed in composite keys. String keys require deterministic collations. CDC groups by the full key. Updating any primary key column records a delete of the old key and a write of the new key.
 
 Initialization currently scans Heap rows and batches inserts through the Appender in the worker process, with no libpq or Quack round trips. The PostgreSQL 19.0 experiment validated a parallel snapshot import and CDC continuity using DuckDB's `postgres` extension on the primary and physical hot standby. The pg_duckdb in-process scanner can also reuse an active PostgreSQL snapshot for future parallel and vectorized load experiments. [Scanner experiment and throughput](initialization-postgres-experiment.en.md) · [pg_duckdb scanner](https://github.com/duckdb/pg_duckdb/blob/4e921ffbe4a16b3caec6cf24ca0151fa9d88032d/src/scan/postgres_table_reader.cpp#L77)
@@ -128,17 +126,9 @@ Supported column types include Boolean, all three integer widths, floating point
 | `ALTER TABLE` | Update `prism.mirrors.schema_revision` transactionally. Apply supported renames, column adds and drops, removal of `NOT NULL`, and changes between text types with compatible DuckDB mappings. This includes constant defaults PostgreSQL stores as missing values. A Heap rewrite or primary key change rebuilds the affected mirror with its new schema. An unmappable table is marked `invalid` and is rebuilt when it becomes compatible again. |
 | `DROP TABLE` | Drop the corresponding DuckDB table after the source commit. Other mirrors remain available through the shared listener. The old OID stays registered as `invalid` until it is removed with `prism.drop_mirror(oid)`. |
 
-Registration and structural changes requiring a rescan affect only their target tables. The worker uses single-table snapshot visibility to skip WAL changes already included in the copy, keeping the existing slot. The affected mirrors stop providing new read endpoints while syncing schema, copying, and catching up. The remaining mirrors can still be queried through Quack. Large snapshots run on the same worker and can delay CDC processing. The prototype also rescans a table if a change arrives with missing content for an unchanged TOAST field.
+Registration and structural changes requiring a rescan affect only their target tables. The worker uses single-table snapshot visibility to skip WAL changes already included in the copy, keeping the existing slot. The affected mirrors stop providing new read endpoints while syncing schema, copying, and catching up. The remaining mirrors can still be queried through Quack. Large snapshots run on the same worker and can delay CDC processing. The worker rescans a table if a change arrives without the contents of an unchanged TOAST field.
 
-### Local latency sample
-
-These measurements used the single-mirror prototype on macOS arm64. PostgreSQL 19.0 and DuckDB 2.0.1 ran on the same host. The initial mirror had 100,000 rows and two `BIGINT` columns. A single writer committed sequentially without concurrent analytic queries. Each cell is the median of 12 trials, timed from PostgreSQL commit return until `prism.status.applied_lsn` covered the write. The run used default immediate flush at WAL end, `flush_ms = 20`, and `batch_rows = 10000`.
-
-| Changed rows per PostgreSQL transaction | Idle WAL polling interval | INSERT | UPDATE | DELETE |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | 100 ms | 73 ms | 41 ms | 66 ms |
-| 1 | 10 ms | 9 ms | 8 ms | 9 ms |
-| 10000 | 10 ms | 18 ms | 30 ms | 15 ms |
+## Regression checks
 
 Run isolated-cluster checks from the repository root after installation. `test/sql_activation.py` uses `wal_level = logical` on PG 18 and the default WAL settings on PG 19. It checks online activation of two databases, restart recovery, dump and restore, extension removal, and online discovery on physical hot standby.
 

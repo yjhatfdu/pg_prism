@@ -4,11 +4,11 @@
 
 ## 按库启用和停用
 
-实例启动时预加载扩展后，在目标库执行 `CREATE EXTENSION pg_prism CASCADE`，再用 `prism.create_mirror(regclass)` 登记表。默认模式在首张镜像登记提交后异步启动该库的 worker，回滚的登记不会触发启动。其他数据库可以用相同的 SQL 在线启用。[SQL 启用与默认值](install.zh.md#通过-sql-按库启用)
+实例启动时预加载扩展后，在目标库执行 `CREATE EXTENSION pg_prism CASCADE`，再用 `prism.create_mirror(regclass)` 登记表。首张镜像登记提交后异步启动该库的 worker，回滚的登记不会触发启动。其他数据库可以用相同的 SQL 在线启用。[SQL 启用与默认值](install.zh.md#通过-sql-按库启用)
 
 同库的镜像共享 worker、DuckDB 文件 `prism_<数据库 OID>.duckdb` 和一个自动分配端口的 Quack 服务。镜像登记、逻辑槽、同步水位、重建请求和状态视图都按数据库隔离。
 
-取消最后一张镜像登记后，worker 释放逻辑槽并等待后续登记。`DROP EXTENSION pg_prism` 会等待当前库 worker 完成正在进行的镜像元数据事务。在自动启用模式下，卸载提交后当前库的 worker 停止，逻辑槽释放，本地镜像文件仍保留。删除数据库前可先卸载扩展，并通过 `pg_replication_slots` 确认对应的槽已经释放。
+取消最后一张镜像登记后，worker 释放逻辑槽并等待后续登记。`DROP EXTENSION pg_prism` 会等待当前库 worker 完成正在进行的镜像元数据事务。对于通过 SQL 启用的数据库，卸载提交后，worker 停止，逻辑槽释放，本地镜像文件保留。删除数据库前可先卸载扩展，并通过 `pg_replication_slots` 确认对应的槽已经释放。
 
 按库自动启用管理镜像 worker 的生命周期。按代价自动选路是独立的试验性会话选项，`prism.cost_based_routing` 默认 `off`。[查询路由](query-routing.md)
 
@@ -59,7 +59,7 @@ ORDER BY checkpointed_data_bytes DESC NULLS LAST;
 
 ## 还原与重建
 
-镜像源表以 `regclass` 记录。正常 `pg_dump` 会通过扩展配置表导出仍存在的源表登记，`pg_restore` 因而可以按关系名解析到目标库的 OID。目标实例预加载扩展并使用自动启用模式时，登记导入后会自动启动 worker、创建本地槽并构建 DuckDB 镜像。使用固定列表的实例仍由 `prism.database` 或 `prism.databases` 决定启动哪些库。[安装与迁移](install.zh.md#升级现有实例)
+镜像源表以 `regclass` 记录。正常 `pg_dump` 会通过扩展配置表导出仍存在的源表登记，`pg_restore` 因而可以按关系名解析到目标库的 OID。目标实例预加载扩展后，还原镜像登记会启动 worker、创建本地槽并构建 DuckDB 镜像。[启用 pg_prism](install.zh.md#启用-postgresql)
 
 `prism.rebuild_mirror(regclass)` 只重建本节点的指定表，沿用现有槽和 Quack 服务。等该表 `state = 'ready'` 且 `rebuild_pending = false` 后可以使用重建后的镜像。
 
@@ -113,8 +113,6 @@ WHERE plugin = 'pg_prism' AND database = current_database();
 
 Worker 根据 PostgreSQL OID 绑定源表，每张镜像的内部名称为 `prism_mirror.r_<oid>`。`prism.create_mirror(regclass)` 校验并登记表，worker 从 PG 目录生成列名、类型、`NOT NULL` 和主键，用 PG 快照直接扫描 Heap 并通过 DuckDB Appender 导入。镜像按源表定义分配列，遵循 PostgreSQL Heap 的上限。PG 19 普通表最多 1,600 列，仍受单条元组大小限制。[PostgreSQL 19 限制](https://www.postgresql.org/docs/19/limits.html) · [宽表回归](../test/wide_tables.py)
 
-已有 64 列以内的镜像保留原有表结构指纹，升级后可以从现有镜像文件和逻辑槽恢复。
-
 源表使用默认 replica identity 和不可延迟的主键。主键支持 `smallint`、`integer`、`bigint`、`text`、`varchar` 和 `uuid`，可混合组成复合键。字符串键须使用确定性排序规则。CDC 按完整主键合批，UPDATE 改动任一键列时记录旧键删除和新键写入。
 
 当前初始化按行读取 Heap，由 Appender 在 worker 内批量写入，没有 libpq 或 Quack 往返。PG 19.0 实验构建已通过 DuckDB `postgres` 扩展的并行快照导入和 CDC 校验，覆盖主库及物理热备。`pg_duckdb` 的进程内扫描器也能沿用活动 PG 快照，可用于后续并行扫描和向量化导入实验。[Scanner 实验和吞吐结果](initialization-postgres-experiment.md) · [pg_duckdb 扫描器](https://github.com/duckdb/pg_duckdb/blob/4e921ffbe4a16b3caec6cf24ca0151fa9d88032d/src/scan/postgres_table_reader.cpp#L77)
@@ -128,17 +126,9 @@ Worker 根据 PostgreSQL OID 绑定源表，每张镜像的内部名称为 `pris
 | `ALTER TABLE` | 事务性地更新 `prism.mirrors.schema_revision`。对支持的列重命名、增删列、移除非空约束及与 DuckDB 类型映射兼容的文本类型变化，直接修改镜像结构。支持 PostgreSQL 用缺失值保存的常量默认值。堆重写、主键变更等操作按新结构只重建受影响的镜像。结构不可映射时标为 `invalid`，恢复兼容后重建该表。 |
 | `DROP TABLE` | 源端提交后，worker 直接删除对应 DuckDB 镜像表，其他镜像仍由同一服务提供查询。旧 OID 的登记保留为 `invalid`，可用 `prism.drop_mirror(oid)` 清除。 |
 
-新增和需要重扫的结构同步只扫描受影响的表。Worker 用单表快照的事务可见性过滤已包含的 WAL 变更，沿用已有逻辑槽。受影响的镜像在结构同步、复制和追赶时暂缓发放新的读入口，其他镜像继续由共享 Quack 查询。大表复制仍由同一个 worker 执行，因此复制期间可能累积 CDC 待处理 WAL。收到缺少未改动 TOAST 列内容的变更时，原型也会补扫该表。
+新增和需要重扫的结构同步只扫描受影响的表。Worker 用单表快照的事务可见性过滤已包含的 WAL 变更，沿用已有逻辑槽。受影响的镜像在结构同步、复制和追赶时暂缓发放新的读入口，其他镜像继续由共享 Quack 查询。大表复制仍由同一个 worker 执行，因此复制期间可能累积 CDC 待处理 WAL。收到缺少未改动 TOAST 列内容的变更时，worker 会重扫该表。
 
-### 本地延迟抽测
-
-单镜像原型在 macOS arm64 上的测量。PG 19.0 和 DuckDB 2.0.1 同机运行，镜像初始 10 万行，两列 `BIGINT`，单写入端依次提交，无并发分析查询。每格取 12 次样本的中位数，计时从 PG 提交返回到 `prism.status.applied_lsn` 覆盖该次写入。测量使用默认的 WAL 末尾立即提交，以及 `flush_ms = 20` 和 `batch_rows = 10000`。
-
-| PG 每事务变更行数 | 空闲 WAL 轮询间隔 | INSERT | UPDATE | DELETE |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | 100 ms | 73 ms | 41 ms | 66 ms |
-| 1 | 10 ms | 9 ms | 8 ms | 9 ms |
-| 10000 | 10 ms | 18 ms | 30 ms | 15 ms |
+## 回归检查
 
 安装完成后可在仓库根目录运行隔离集群验收。`test/sql_activation.py` 在 PG 18 上设置 `wal_level = logical`，在 PG 19 上使用默认 WAL 配置，验证双库在线启用、重启恢复、dump/restore、卸载清理和物理热备在线发现。
 

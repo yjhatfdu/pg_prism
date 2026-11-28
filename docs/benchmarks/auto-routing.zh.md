@@ -22,10 +22,10 @@
 
 ## 校准内容
 
-- ClickBench Q24、Q26 按未输出的时间列排序。自动路径现在允许保留 PG 的隐藏列描述，使用 DuckDB 完成排序和限制行数，返回可见列。
+- ClickBench Q24、Q26 按未输出的时间列排序。本轮校准保留了 PG 的隐藏列描述，由 DuckDB 排序、限制行数并返回可见列。
 - ClickBench Q20、Q21 的字符串匹配以及 Q28 的正则替换开销用于校准每行表达式成本。小 LIMIT 使用保留行数估算 Top-N，扫描量仍按引用列计算。
 - TPC-H Q19 的跨表 OR 和 IN 列表可在 DuckDB 变成 MARK JOIN。模型给残留在跨表 OR 中的列表成员判断增加启动成本。
-- PG 已展开到同一查询层、且能按原表数量核对的关系可参与代价比较，包括部分 EXISTS。需保留子计划的结构继续使用原生计划。
+- PG 已展开到同一查询层、且能按原表数量核对的关系可参与代价比较，包括部分 EXISTS。这一阶段的校准使用原生计划执行带子计划的查询。
 
 校准后，ClickBench Q24 和 Q26 自动执行分别为 5.80 ms 和 6.15 ms。Q28 模型估算 84.18 ms，该轮强制镜像实测 88.15 ms。
 
@@ -216,9 +216,9 @@ SF 1 使用同一校准模型。代价误选为 无，缺候选的显著误选�
 
 Q18 的 `IN` 子查询在 PG 规划时转成了连接，内部 `GROUP BY ... HAVING` 仍构成派生关系。诊断中，顶层四个输入里有一个 `RTE_SUBQUERY`，旧估算器在此停止。Q13 的派生聚合同样未进入旧模型。Q15 有 CTE 和 InitPlan，Q02、Q17、Q20 保留 SubPlan，Q11、Q22 保留 InitPlan。
 
-这些查询现在可以在完整原生计划生成后参与代价比较。估算按原 SQL 中每次表引用的列和行数收费，使用 PG 计划的中间行数估算 JOIN 和聚合。选中镜像时复用强制镜像的 SQL 转换和执行，整份原生计划仍可回退。`EXPLAIN` 显示 `Cost estimate: Whole query`。
+本轮实验在 PG 生成完整的原生计划后对这些查询进行代价比较。估算按原 SQL 中每次表引用的列和行数收费，使用 PG 计划的中间行数估算 JOIN 和聚合。选中镜像时复用强制镜像的 SQL 转换和执行，整份原生计划仍可回退。`EXPLAIN` 显示 `Cost estimate: Whole query`。
 
-八条在 SF 0.1 和 SF 1 均成功生成候选，两个规模各 22 条结果通过三路对照。SF 0.1 新版有 3 条显著误选，SF 1 自动选择镜像 21 条，显著误选 1 条。
+八条在 SF 0.1 和 SF 1 均成功生成候选，两个规模各 22 条结果通过三路对照。本轮模型在 SF 0.1 有 3 条显著误选，SF 1 自动选择镜像 21 条，显著误选 1 条。
 
 | 查询 | SF 1 原生 PG（ms） | SF 1 强制镜像（ms） | SF 1 自动（ms） | 自动路径 |
 | --- | ---: | ---: | ---: | --- |
@@ -233,13 +233,11 @@ Q18 的 `IN` 子查询在 PG 规划时转成了连接，内部 `GROUP BY ... HAV
 
 SF 1 仍有显著误选的查询为 Q11。整条查询模型给镜像估算 13.38 ms，换算并加余量后高于原生计划的 10,367.11 代价单位，因此选了 PG。同轮强制镜像的中位耗时为 19.37 ms，原生 PG 为 56.58 ms。
 
-完整样本和计划位于本地 `results/benchmark/auto-tpch-sf0.1-whole-query.json` 与 `results/benchmark/auto-tpch-sf1-whole-query.json`。
-
 ## Q11 的 InitPlan 成本校准
 
 SF 1 的原生 Q11 用标量 `InitPlan` 计算 `HAVING` 阈值，执行一次并占约 16.33 ms。主查询和 `InitPlan` 各通过 `Nested Loop` 对 `partsupp` 做 396 次索引扫描，每次取回 80 行。两处连接各估算 32,000 行，实际各为 31,680 行。三次热缓存 `EXPLAIN (ANALYZE, BUFFERS)` 中，两处索引扫描累计耗时的中位数为 24.55 ms，整条查询有 66,118 次共享块命中和 0 次共享块读取。只在诊断会话关闭嵌套循环后，PG 改用哈希连接和顺序扫描，执行中位数由 46.25 ms 增至 82.14 ms。[PostgreSQL 19 EXPLAIN](https://www.postgresql.org/docs/19/using-explain.html)
 
-PG 已将 `InitPlan` 计入总代价。原计划的 10,367.11 代价单位按 Prism 原来的比例只折合约 10.37 ms，低于实测的两处索引回表耗时。Prism 现在对具有这种回表形态的标量 `InitPlan` 使用 `prism.cost_pg_index_heap_tuple_us`，默认每行 0.35 微秒。SF 1 估算回表 64,000 行，对应 22,400 代价单位的比较下限。镜像代价含余量为 15,386.45，因而胜出。PG 计划原有代价保持 10,367.11。
+PG 已将 `InitPlan` 计入总代价。原计划的 10,367.11 代价单位按 Prism 原来的比例只折合约 10.37 ms，低于实测的两处索引回表耗时。本轮校准使用 `prism.cost_pg_index_heap_tuple_us` 的默认值，即每行 0.35 微秒，来估算这类标量 `InitPlan` 的回表耗时。SF 1 估算回表 64,000 行，对应 22,400 代价单位的比较下限。镜像代价含余量为 15,386.45，因而胜出。PG 计划原有代价保持 10,367.11。
 
 同一规模四个会话轮换执行，预热后各取五个客户端计时样本。校准关闭时将会话参数设为 `0`，开启时使用默认值。
 
@@ -248,10 +246,8 @@ PG 已将 `InitPlan` 计入总代价。原计划的 10,367.11 代价单位按 Pr
 | SF 0.1 | 5.36 | 9.68 | PG · 5.43 | PG · 5.10 |
 | SF 1 | 43.04 | 9.86 | PG · 43.69 | 镜像 · 10.06 |
 
-两个规模各 22 条查询均通过原生 PG、强制镜像和自动模式的结果对照。SF 1 的 22 条均选镜像，与本轮逐条实测的较快路径一致。SF 0.1 仍有 3 条显著误选（Q09、Q13、Q16）。完整计时、原生剖析和计划位于本地 `results/benchmark/auto-tpch-sf1-initplan.json` 与 `results/benchmark/auto-tpch-sf0.1-initplan.json`。
+两个规模各 22 条查询均通过原生 PG、强制镜像和自动模式的结果对照。SF 1 的 22 条均选镜像，与本轮逐条实测的较快路径一致。SF 0.1 仍有 3 条显著误选（Q09、Q13、Q16）。
 
 ## 复现
 
-在现有 [ClickBench 和 TPC-H 命令](../benchmark-plan.md) 上加 `--auto-route`。ClickBench 用 `--shards 1`，TPC-H 用 `--scale-factor 0.1` 或 `--scale-factor 1`。各档临时集群及数据均已清理。
-
-本地 `results/benchmark/` 保留 `auto-clickbench-1m-baseline.json`, `auto-clickbench-1m-calibrated.json`, `auto-tpch-sf0.1-baseline.json`, `auto-tpch-sf0.1-calibrated.json`, `auto-tpch-sf1-holdout.json`，包含原 SQL、逐次计时、计划、结果指纹及构建标识。
+在基准命令中加 `--auto-route`。ClickBench 用 `--shards 1`，TPC-H 用 `--scale-factor 0.1` 或 `--scale-factor 1`。通过 `--report` 指定保存逐条结果的 JSON 路径。[ClickBench 和 TPC-H 命令](../benchmark-plan.md)

@@ -16,7 +16,7 @@
 
 ## 环境与查询对照
 
-本机已确认有源码构建的 PostgreSQL 19.0 和 DuckDB 2.0.1 CLI，机器为 Apple M1 Max、10 核、32 GiB 内存。统一使用包含 `51efe0d` 的 Quack 动态端口修复和宽表支持的构建。正式运行时记录实际二进制版本、构建参数、源码提交和工作区状态。使用项目现有的 PGXS 安装方式和 Quack/httpfs 包。 [安装说明](install.zh.md)
+实验使用 Apple M1 Max（10 核、32 GiB 内存）、源码构建的 PostgreSQL 19.0 和 DuckDB 2.0.1。复测时通过 PGXS 安装，并使用配套的 Quack 和 httpfs 扩展。记录每次运行使用的二进制版本、构建参数和源码提交。 [安装说明](install.zh.md)
 
 每档使用同一 PG 19.0 实例、同一逻辑库和同一组普通 Heap 表。两组都关闭 `duckdb.force_execution`，分别使用持续连接，采用相同角色、会话设置和查询 SQL。集群使用 UTF-8、`C` 排序规则，查询会话统一时区和日期格式。单次只运行一条查询。PG 采用原生优化器和该构建的默认并行设置，记录运行中实际启用的并行 worker 数。Prism 的 `prism.duckdb_threads` 默认由 DuckDB 自动选择。单表脚本可用 `--duckdb-threads` 指定线程数，报告保存 worker 实际使用的配置值。复测首档可指定 `--duckdb-threads 2` 保持原线程预算。 [查询路由](query-routing.md) · [DuckDB 线程配置](operations.md#duckdb-线程数)
 
@@ -92,7 +92,7 @@ WHERE id BETWEEN 500001 AND 500100 ORDER BY id;
 
 ## ClickBench
 
-固定上游提交 `b243c0a2064f26b0eaba19af089d1d3f7f25f964`。各档取 `hits_0`、`hits_{0,20,40,60,80}`、`hits_{0,10,20,30,40,50,60,70,80,90}`、`hits_{0,2,4,…,98}` 或全部 `hits_{0..99}`，每档包含前一档数据。已用 HTTP HEAD 校验 100 个对象可访问。10 分片、50 分片和全量的压缩源文件合计分别约 1.31 GiB、6.74 GiB 和 13.73 GiB。行数以 Parquet 和实际导入核对结果为准。 [ClickBench 数据下载](https://github.com/ClickHouse/ClickBench/blob/b243c0a2064f26b0eaba19af089d1d3f7f25f964/README.md)
+固定上游提交 `b243c0a2064f26b0eaba19af089d1d3f7f25f964`。各档取 `hits_0`、`hits_{0,20,40,60,80}`、`hits_{0,10,20,30,40,50,60,70,80,90}`、`hits_{0,2,4,…,98}` 或全部 `hits_{0..99}`，每档包含前一档数据。10 分片、50 分片和全量的压缩源文件合计分别约 1.31 GiB、6.74 GiB 和 13.73 GiB。行数以 Parquet 和实际导入核对结果为准。 [ClickBench 数据下载](https://github.com/ClickHouse/ClickBench/blob/b243c0a2064f26b0eaba19af089d1d3f7f25f964/README.md)
 
 保留上游 105 列，两种模式读同一张 Heap 表。上游 DDL 中的 `HitColor CHAR` 映射为 `VARCHAR(1)`，先核对源值转换，再导入。其余字段沿用上游 PostgreSQL 类型。尾部加入稳定的 `bigint` 主键，值取 `shard_number * 1000000000::bigint + file_row_number + 1`。导入前核对 Parquet 的逻辑类型、数值范围和日期单位。每次只处理一个分片，使用 DuckDB CLI 流式交给 `psql COPY`。 [PostgreSQL DDL](https://github.com/ClickHouse/ClickBench/blob/b243c0a2064f26b0eaba19af089d1d3f7f25f964/postgresql/create.sql) · [Parquet 行号参数](https://duckdb.org/docs/2.0/data/parquet/overview#parameters)
 
@@ -108,9 +108,9 @@ python3 bench/clickbench.py --pg-bin "$PG_BIN" --duckdb "$DUCKDB" --shards 10 --
   --report results/benchmark/clickbench-10000000-threads10.json
 ```
 
-5000 万行档使用 `--shards 50 --max-gib 62`。临时集群的预算包含 Heap、索引、WAL、镜像和查询溢写。卷的空闲空间下限仍为 64 GiB。如果两种执行方式共用已下载的分片，可用 `--source-dir` 传入暂存目录。该目录也需要计入卷占用，在两组实验结束后清理。
+5000 万行档使用 `--shards 50 --max-gib 62`。临时集群的预算包含 Heap、索引、WAL、镜像和查询溢写。如果两种执行方式共用已下载的分片，可用 `--source-dir` 传入暂存目录。该目录也需要计入卷占用，在两组实验结束后清理。
 
-在首档的 43 条原版查询中，39 条走镜像，其中 27 条的结果直接校验通过。4 条回退到原生 PG。11 条有排序条件的查询返回不同的行或顺序，另有 1 条使用无序 `LIMIT`。27 条参与对照的查询耗时比中位数为 15.0 倍，临时集群已清理。这是后续表达式路由改进前的结果。
+在首档的 43 条原版查询中，39 条走镜像，其中 27 条的结果直接校验通过。4 条回退到原生 PG。11 条有排序条件的查询返回不同的行或顺序，另有 1 条使用无序 `LIMIT`。27 条参与对照的查询耗时比中位数为 15.0 倍。这是后续表达式路由改进前的结果。
 
 ### DuckDB 直接读取 Parquet
 
@@ -149,7 +149,7 @@ PG 19.0 与 DuckDB 2.0.1 在两个档位都完成了 43 条原 SQL 的路由校�
 | 10,000,000 | 48.02 s | 0.860 s | 1.684 s |
 | 50,000,000 | 371.98 s | 3.452 s | 5.962 s |
 
-5000 万行的 COPY 耗时 770.75 秒，镜像注册到就绪耗时 300.96 秒。临时集群采样峰值为 51.89 GiB，公用分片另占 6.74 GiB。计时期间本机运行了 Time Machine 备份并创建 APFS 快照，绝对耗时包含当时的主机负载。分片、集群和测试构建已清理。
+5000 万行的 COPY 耗时 770.75 秒，镜像注册到就绪耗时 300.96 秒。临时集群采样峰值为 51.89 GiB，公用分片另占 6.74 GiB。
 
 ## TPC-H
 
@@ -190,9 +190,7 @@ GROUP BY n.n_name ORDER BY n.n_name;
 | 1 | 6,001,215 | 9.815 秒 | 0.475 秒 | 20.67 倍 | 3.63 GiB |
 | 3 | 17,996,609 | 27.382 秒 | 0.880 秒 | 31.11 倍 | 8.82 GiB |
 
-SF 3 的 PG 表和索引为 5.47 GiB，DuckDB 镜像为 1.58 GiB。逐表 COPY 合计 1,125.06 秒，镜像注册到就绪为 42.55 秒。Q17 得到非空的精确数值结果，Q22 得到 7 行，两条查询都与 PG 一致。Q11 在 SF 3 的固定参数下两端均返回 0 行。本机在测试期间运行过 Time Machine 备份。
-
-原始 JSON 位于本地 `results/benchmark/`，文件为 `tpch-sf0.1-threads10.json`、`tpch-sf1-threads10.json` 和 `tpch-sf3-threads10.json`。三个档位的 CSV、PG 集群和 DuckDB 镜像均已清理。
+SF 3 的 PG 表和索引为 5.47 GiB，DuckDB 镜像为 1.58 GiB。逐表 COPY 合计 1,125.06 秒，镜像注册到就绪为 42.55 秒。Q17 得到非空的精确数值结果，Q22 得到 7 行，两条查询都与 PG 一致。Q11 在 SF 3 的固定参数下两端均返回 0 行。
 
 ## 试验性自动选路
 
@@ -210,11 +208,21 @@ ClickBench 和 TPC-H 脚本都接受 `--auto-route`，在同一数据和集群�
 
 表中为中位数。对照实验为 `SUM/COUNT` 换用分块除法，10 万组时分别得到 `SUM/COUNT` 16.500 ms、`prism_pg_avg` 17.034 ms。当前镜像路由统一使用 `SUM/COUNT` 加精确除法。[AVG 执行语义](query-routing.md#pg_duckdb-衔接)
 
+## CDC 延迟抽测
+
+开发阶段在 macOS arm64 上对单张镜像做了延迟抽测。PG 19.0 和 DuckDB 2.0.1 同机运行，镜像初始 10 万行，两列 `BIGINT`，单写入端依次提交，无并发分析查询。每格取 12 次样本的中位数，计时从 PG 提交返回到 `prism.status.applied_lsn` 覆盖该次写入。测量使用默认的 WAL 末尾立即提交，以及 `flush_ms = 20` 和 `batch_rows = 10000`。
+
+| PG 每事务变更行数 | 空闲 WAL 轮询间隔 | INSERT | UPDATE | DELETE |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 100 ms | 73 ms | 41 ms | 66 ms |
+| 1 | 10 ms | 9 ms | 8 ms | 9 ms |
+| 10000 | 10 ms | 18 ms | 30 ms | 15 ms |
+
 ## 磁盘预算与逐档清理
 
-准备阶段 `df -h` 显示项目目录和 `/tmp` 属于同一 APFS 数据卷，可用空间约 144 GiB。先按 **单档 32 GiB、卷可用空间下限 64 GiB** 控制运行。预算覆盖 PGDATA、Heap 与索引、PG WAL、DuckDB 文件与 WAL、导入源及临时文件。每档在下载、导入、镜像初始化和计时各阶段监控空间，达到阈值就停止该档并清理。使用小档实测峰值估算能否继续扩大。
+单表、ClickBench 和 TPC-H 脚本通过 `--max-gib` 设置单档占用预算（默认 32 GiB），通过 `--min-free-gib` 设置卷可用空间下限（默认 64 GiB）。预算应包含 PGDATA、Heap 与索引、PG WAL、DuckDB 文件与 WAL、导入源和临时文件。根据小档实测峰值判断能否扩大规模。
 
 1. 为每档创建独立的临时目录。把 PGDATA、PG socket、默认的 `<PGDATA>.pg_prism`、导入源、DuckDB 临时文件和服务日志全部放在该目录下。共用已安装的二进制和扩展。TPC-H 生成器如需安装 `tpch`，用该档的 `extension_directory`。
 2. 用 `du` 和运行期间的采样记录临时目录峰值，用 `pg_total_relation_size()` 记录 Heap 与索引，用 `prism.disk_usage` 和 `prism.table_disk_usage` 记录 DuckDB 文件占用和表级估算。在该档目录外保留结果、查询计划、版本、数据来源、实际行数与错误摘要。
 3. 关闭该档客户端，用该集群的 `pg_ctl -D <PGDATA> -m fast -w stop` 停库，确认该目录对应的 postmaster 和 worker 已退出，然后删除临时目录。正常完成、失败、中止或超过磁盘预算都走同一清理路径。
-4. 确认临时路径已清除，记录清理前后的 `df`。目录采样和 APFS 卷的可用空间变化各自记录。完成清理校验后才启动下一档。
+4. 确认临时目录已清除后再启动下一档。

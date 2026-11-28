@@ -25,7 +25,7 @@ Timing uses the original SQL. For ClickBench ties or unordered limits, all three
 - ClickBench Q24 and Q26 sort by a timestamp outside the visible output. The automatic path retains PostgreSQL’s hidden column layout, lets DuckDB do the sort and limit, and returns the visible columns.
 - The measured string predicates in ClickBench Q20 and Q21 and the regular expression in Q28 inform per-row expression costs. Small limits use the retained row count in the Top-N model, and scan cost still uses the referenced columns.
 - TPC-H Q19 can turn cross-table OR and IN expressions into DuckDB MARK joins. The model adds startup work for list membership tests that remain in a cross-table OR.
-- Relations that PostgreSQL flattens into the same query level can enter the cost comparison when the number of source occurrences matches, including some EXISTS queries. Queries that still require subplans use native plans.
+- Relations that PostgreSQL flattens into the same query level can enter the cost comparison when the number of source occurrences matches, including some EXISTS queries. The calibration variant at this stage used native plans for queries with subplans.
 
 After calibration, ClickBench Q24 and Q26 took 5.80 ms and 6.15 ms in automatic mode. The model estimated 84.18 ms for Q28, whose required mirror median was 88.15 ms in that run.
 
@@ -216,7 +216,7 @@ SF 1 used the same calibrated model. Material cost misroutes occurred on none. Q
 
 PostgreSQL turned Q18’s IN subquery into a join, with its GROUP BY and HAVING still in a derived relation. The diagnostic run found one RTE_SUBQUERY among the four inputs, where the previous estimator stopped. Q13 also had a derived aggregate. Q15 had a CTE and InitPlan, Q02, Q17, and Q20 had SubPlans, and Q11 and Q22 had InitPlans.
 
-These queries can now enter cost comparison after PostgreSQL builds the complete native plan. The estimate charges each table occurrence for the referenced columns and uses intermediate PostgreSQL row estimates to approximate join and aggregate work. A winning mirror uses the required mirror mode’s SQL conversion and execution with the full native fallback. EXPLAIN reports `Cost estimate: Whole query`.
+For this experiment, Prism compared these queries after PostgreSQL built the complete native plan. The estimate charges each table occurrence for the referenced columns and uses intermediate PostgreSQL row estimates to approximate join and aggregate work. A winning mirror uses the required mirror mode’s SQL conversion and execution with the full native fallback. EXPLAIN reports `Cost estimate: Whole query`.
 
 The eight queries generated candidates at SF 0.1 and SF 1. Results matched across the three modes for all 22 queries at each scale. The new model had 3 material misroutes at SF 0.1. At SF 1, automatic routing chose 21 mirrors and had 1 material misroutes.
 
@@ -233,13 +233,11 @@ The eight queries generated candidates at SF 0.1 and SF 1. Results matched acros
 
 Q11 was the remaining material misroute at SF 1. Its whole-query mirror estimate of 13.38 ms exceeded the native plan's 10,367.11 cost units after conversion and margin. The required mirror median was 19.37 ms, and native PostgreSQL took 56.58 ms in the same run.
 
-Full samples and plans are available locally in `results/benchmark/auto-tpch-sf0.1-whole-query.json` and `results/benchmark/auto-tpch-sf1-whole-query.json`.
-
 ## InitPlan cost calibration for Q11
 
 At SF 1, native Q11 computes the `HAVING` threshold in a scalar `InitPlan` that runs once and takes about 16.33 ms. The main query and the `InitPlan` each perform 396 index scans on `partsupp` under a nested loop, fetching 80 rows per scan. PostgreSQL estimates 32,000 rows for each join and each produces 31,680. Across three warm-cache `EXPLAIN (ANALYZE, BUFFERS)` runs, the two index scans took a combined median of 24.55 ms. The query recorded 66,118 shared block hits and zero shared block reads. Disabling nested loops in the diagnostic session switched PostgreSQL to hash joins and sequential scans, raising median execution time from 46.25 ms to 82.14 ms. [PostgreSQL 19 EXPLAIN](https://www.postgresql.org/docs/19/using-explain.html)
 
-PostgreSQL already charges for the `InitPlan`. At Prism's existing conversion rate, the native total of 10,367.11 cost units corresponds to roughly 10.37 ms, below the measured time of the two index scans and their heap fetches. Prism now uses `prism.cost_pg_index_heap_tuple_us` for scalar `InitPlan` nodes with this access pattern. Its default is 0.35 microseconds per tuple. The SF 1 estimate of 64,000 heap tuples gives a comparison floor of 22,400 cost units. The mirror wins at 15,386.45 cost units including its margin. PostgreSQL's native plan still reports 10,367.11.
+PostgreSQL already charges for the `InitPlan`. At Prism's existing conversion rate, the native total of 10,367.11 cost units corresponds to roughly 10.37 ms, below the measured time of the two index scans and their heap fetches. The calibration used `prism.cost_pg_index_heap_tuple_us` at its default of 0.35 microseconds per tuple for scalar `InitPlan` nodes with this access pattern. The SF 1 estimate of 64,000 heap tuples gives a comparison floor of 22,400 cost units. The mirror wins at 15,386.45 cost units including its margin. PostgreSQL's native plan still reports 10,367.11.
 
 For each scale, four sessions rotated execution order and collected five client timings each after warm-up. The disabled run set the session parameter to `0`. The enabled run used the default.
 
@@ -248,10 +246,8 @@ For each scale, four sessions rotated execution order and collected five client 
 | SF 0.1 | 5.36 | 9.68 | PG · 5.43 | PG · 5.10 |
 | SF 1 | 43.04 | 9.86 | PG · 43.69 | Mirror · 10.06 |
 
-All 22 queries at both scales passed result comparison across native PostgreSQL, required mirror, and automatic routing. At SF 1, the mirror was both selected and faster for all 22 queries in this run. SF 0.1 still had three material misroutes (Q09, Q13, and Q16). Full timings, native profiles, and plans are available locally in `results/benchmark/auto-tpch-sf1-initplan.json` and `results/benchmark/auto-tpch-sf0.1-initplan.json`.
+All 22 queries at both scales passed result comparison across native PostgreSQL, required mirror, and automatic routing. At SF 1, the mirror was both selected and faster for all 22 queries in this run. SF 0.1 still had three material misroutes (Q09, Q13, and Q16).
 
 ## Reproduction
 
-Add `--auto-route` to the [ClickBench and TPC-H commands](../benchmark-plan.en.md). Use `--shards 1` for ClickBench and `--scale-factor 0.1` or `--scale-factor 1` for TPC-H. The temporary clusters and their data were removed after each tier.
-
-The local `results/benchmark/` directory contains `auto-clickbench-1m-baseline.json`, `auto-clickbench-1m-calibrated.json`, `auto-tpch-sf0.1-baseline.json`, `auto-tpch-sf0.1-calibrated.json`, `auto-tpch-sf1-holdout.json` with the original SQL, individual timings, plans, result fingerprints, and build identifiers.
+Add `--auto-route` to the benchmark commands. Use `--shards 1` for ClickBench and `--scale-factor 0.1` or `--scale-factor 1` for TPC-H. Set `--report` to save the per-query results as JSON. [ClickBench and TPC-H commands](../benchmark-plan.en.md)

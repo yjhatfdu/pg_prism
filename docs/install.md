@@ -13,7 +13,7 @@ make -j4
 make install
 ```
 
-You can also use `export PGXS=/path/to/pgxs.mk` in place of `PG_CONFIG`. Run `make install` with write access to the PostgreSQL installation. Stop PostgreSQL before replacing an installed version.
+You can also use `export PGXS=/path/to/pgxs.mk` in place of `PG_CONFIG`. Run `make install` with write access to the PostgreSQL installation.
 
 `make download-deps` needs curl, gzip, and `shasum`. It can run without PostgreSQL or a compiler. It caches the pinned pg_duckdb and DuckDB sources, the DuckDB 2.0.1 shared library, and the signed Quack and httpfs files under `.prism-deps/`. The build verifies the inputs, applies the Prism patch and builds both PostgreSQL modules locally. Both modules load one DuckDB library from `$(pg_config --pkglibdir)/pg_prism/`. The extensions are installed in `$(pg_config --sharedir)/extension/pg_prism/`.
 
@@ -74,7 +74,7 @@ When finished, exit `psql` with `\q` and stop the cluster with `"$pg_bin/pg_ctl"
 
 ### Activate databases through SQL
 
-Leave `prism.database` and `prism.databases` unset for automatic activation. Connect to each UTF-8 database as a superuser and register a source table.
+Connect to each UTF-8 database as a superuser and register a source table.
 
 ```sql
 CREATE EXTENSION pg_prism CASCADE;
@@ -86,13 +86,9 @@ The instance launcher starts a database worker after the first registration comm
 
 By default, each worker lets the operating system allocate a loopback TCP port when Quack binds. The worker publishes the actual endpoint in PostgreSQL shared memory for backends in its database and records the address in the server log. The endpoint can change when the worker restarts.
 
-The mirror directory defaults to `<PGDATA>.pg_prism` alongside PGDATA, which keeps DuckDB files outside PostgreSQL base backups. The PostgreSQL service account needs write access to the directory or permission to create it in PGDATA's parent. For dedicated storage or existing mirrors, set `prism.directory` to the absolute path of an existing writable directory outside PGDATA.
+The mirror directory defaults to `<PGDATA>.pg_prism` alongside PGDATA, which keeps DuckDB files outside PostgreSQL base backups. The PostgreSQL service account needs write access to the directory or permission to create it in PGDATA's parent. For dedicated storage, set `prism.directory` to the absolute path of an existing writable directory outside PGDATA.
 
 Allow one logical slot per database with active mirrors in `max_replication_slots`. In `max_worker_processes`, reserve one process per activated database plus one for the instance launcher, alongside other PostgreSQL workloads.
-
-### Optional fixed database list
-
-Existing deployments can use either `prism.database` for one database or `prism.databases` for an ordered comma-separated list. Double-quote names containing spaces or commas in the list. The default `prism.quack_port = 0` gives each worker an automatically allocated port. A nonzero value assigns consecutive ports in list order. Reserve distinct ports for each instance sharing a host when using this option. Changes to the list or port take effect at PostgreSQL startup.
 
 ### Reporting roles
 
@@ -107,22 +103,6 @@ GRANT SELECT ON orders TO report_reader;
 Set `duckdb.postgres_role = 'prism_analytics'` in the PostgreSQL configuration and restart to apply it. For roles that need the WAL wait function, grant `USAGE` on schema `prism` and `EXECUTE` on `prism.wait_until_applied(pg_lsn, integer)`. See the [application guide](query-routing.en.md) for session behavior.
 
 Experimental cost-based routing defaults to `off`. Enable it explicitly on the reporting session after enabling Prism routing. [Cost-based routing](query-routing.en.md#choose-a-path-by-estimated-cost-experimental)
-
-## Upgrade an existing instance
-
-Stop PostgreSQL to install the updated pg_prism binary, matching pg_duckdb adapter, and bundled extensions. Update physical replicas as well. To move from fixed mode to SQL activation, remove `prism.database` and `prism.databases` during this deployment. Keep the existing `prism.directory` on each node to reuse compatible mirror files and slots.
-
-Rebuild pg_duckdb with the current adapter patch when upgrading to the extended expression routing. The matching adapter is needed for exact numeric casts and result conversion.
-
-The binary release version is recorded in the archive name and build manifest. A database already at SQL extension version `0.1.8` only needs the binary replacement and PostgreSQL restart. After starting PostgreSQL with the updated binaries, run the extension upgrade in each writable database at a SQL version earlier than `0.1.8`.
-
-```sql
-ALTER EXTENSION pg_prism UPDATE TO '0.1.8';
-```
-
-The upgrade keeps existing mirror registrations and records them for automatic discovery. Physical replicas replay the SQL upgrade and activation metadata from the primary. Local mirrors built in a format earlier than 0.1.5 are rebuilt once.
-
-Check `pg_available_extensions` to verify that PostgreSQL sees the installed files. If a mirror does not become ready, inspect `prism.node_status` and the PostgreSQL logs. [Mirror operations](operations.en.md)
 
 ## Build and install a CI package
 
@@ -145,12 +125,8 @@ tar -xzf "$archive"
 "./${archive%.tar.gz}/install.sh" /path/to/pg_config
 ```
 
-Use an account with write access to both PostgreSQL install directories. The installer checks the PostgreSQL version, platform, runtime requirements, and payload hashes. Installation errors restore replaced files from temporary backups. For a later rollback after a successful install, keep the earlier compatible archive or a backup of the previous installation.
+Use an account with write access to both PostgreSQL install directories. The installer checks the PostgreSQL version, platform, runtime requirements, and payload hashes. If installation fails, the installer restores any files it replaced from temporary backups.
 
 Both PostgreSQL modules load one DuckDB 2.0.1 library from `$(pg_config --pkglibdir)/pg_prism/` by a module-relative path. The installer leaves any DuckDB library in the parent directory alone. The macOS adapter links LZ4 statically, and Linux uses the operating system's LZ4 and C++ runtime. Quack and httpfs live under `$(pg_config --sharedir)/extension/pg_prism/`. The build verifies the hashes of the official platform-specific assets, and DuckDB verifies their signatures at load time.
 
-## Preparing a GitHub release
-
-Tagged builds require a clean checkout and a tag matching `v<VERSION>`. Use the archives and checksums from that tag's completed CI matrix for the preview release. Each archive contains `BUILD-MANIFEST.txt` with build versions, source commits, upstream asset hashes, and the minimum platform version. [Changelog](../CHANGELOG.md) · [Third-party notices](../THIRD_PARTY_NOTICES.md)
-
-Enable private vulnerability reporting on the GitHub repository before publishing and verify the report link in the Security tab. [Security policy](../SECURITY.md) · [GitHub private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/configuring-private-vulnerability-reporting-for-a-repository)
+Each archive contains `BUILD-MANIFEST.txt` with build versions, source commits, upstream asset hashes, and the minimum platform version. [Third-party notices](../THIRD_PARTY_NOTICES.md)

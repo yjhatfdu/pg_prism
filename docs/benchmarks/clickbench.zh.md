@@ -2,7 +2,7 @@
 
 2026-11-27 · [English version](clickbench.en.md)
 
-在 **5,000 万行**档，相同的 26 条查询中位耗时合计为原生 PostgreSQL **371.98 秒**、Prism **3.452 秒**、DuckDB 直读 Parquet **5.962 秒**。1,000 万和 5,000 万行档的 **43 条原 SQL** 均成功走 Prism 镜像。5,000 万行的 PG 和 Prism 计时期间，本机运行了 Time Machine 备份。
+在 **5,000 万行**档，相同的 26 条查询中位耗时合计为原生 PostgreSQL **371.98 秒**、Prism **3.452 秒**、DuckDB 直读 Parquet **5.962 秒**。1,000 万和 5,000 万行档的 **43 条原 SQL** 均成功走 Prism 镜像。
 
 ## 查询性能
 
@@ -49,7 +49,7 @@ Heap 校验后注册镜像。Prism worker 对一致性快照做 Heap 扫描，�
 
 ![两个数据档位的 Parquet、PG 表与索引、DuckDB 镜像文件大小，以及 COPY 和镜像就绪耗时](figures/clickbench/loading-storage.zh.png)
 
-图 2。镜像文件大小为就绪时主文件、WAL 和临时文件的逻辑长度之和。目录峰值按已分配块采样，包含集群、镜像、当前导入分片、WAL 和溢写。5,000 万行档的共用输入另占 6.74 GiB。实验使用的分片、集群、镜像和临时构建均已清理。当时的 Time Machine 备份创建了 APFS 快照，快照可继续引用已删除文件的数据块。
+图 2。镜像文件大小为就绪时主文件、WAL 和临时文件的逻辑长度之和。目录峰值按已分配块采样，包含集群、镜像、当前导入分片、WAL 和溢写。5,000 万行档的共用输入另占 6.74 GiB。
 
 ## 1,000 万行并发
 
@@ -78,11 +78,11 @@ Prism 路径的每个客户端独立连接 PG，共用一个 Prism worker。直�
 
 图 3。在本次混合负载中，Prism 吞吐峰值出现在 8 并发，直读峰值出现在 4 并发。16 并发时两条路径都通过结果校验，P95 进一步升至 7.69 秒和 13.15 秒。并发结果适用于 1,000 万行、这组 SQL 和每档 30 秒发压的条件。
 
-## 环境、复现与原始记录
+## 环境与复现
 
-环境为 Apple M1 Max、10 核、32 GiB 内存，源码构建的 PostgreSQL 19.0、pg_duckdb 1.2.2、DuckDB 2.0.1 和 Prism 0.1.8。两档使用同一组 PG 模块二进制，来自包含路由改进的 `ff6049c` 工作区。PG 使用 C 排序规则、UTC、128 MiB `shared_buffers`、4 MiB `work_mem` 和每个 Gather 最多两个并行 worker。三路查询各复用持续连接，每条验证后预热两次，再采样三次。PG 和 Prism 的共同计时在同一临时集群交替进行，DuckDB 直读单独执行，均使用自然缓存。原生 PG 与 Prism 的计时均覆盖客户端发送到读完结果的过程。
+环境为 Apple M1 Max、10 核、32 GiB 内存，源码构建的 PostgreSQL 19.0、pg_duckdb 1.2.2 和 DuckDB 2.0.1。两档使用同一个 pg_prism 开发构建，来自包含路由改进的 `ff6049c` 工作区。PG 使用 C 排序规则、UTC、128 MiB `shared_buffers`、4 MiB `work_mem` 和每个 Gather 最多两个并行 worker。三路查询各复用持续连接，每条验证后预热两次，再采样三次。PG 和 Prism 的共同计时在同一临时集群交替进行，DuckDB 直读单独执行，均使用自然缓存。原生 PG 与 Prism 的计时均覆盖客户端发送到读完结果的过程。
 
-运行入口和磁盘预算见 [实验计划](../benchmark-plan.md#clickbench)。对应脚本为 [PG / Prism](../../bench/clickbench.py)、[DuckDB 直读](../../bench/clickbench_parquet.py) 和 [并发测试](../../bench/clickbench_concurrency.py)。本地 `results/benchmark/` 中的原始文件保留查询、原始样本、结果指纹、构建标识和清理记录。
+脚本将查询、计时样本、结果指纹和构建标识保存到 `--report` 指定的 JSON 文件。[复现命令与磁盘预算](../benchmark-plan.md#clickbench)
 
 | 实验 | JSON 文件 |
 | --- | --- |
