@@ -54,10 +54,11 @@ def route_test(node):
             config.write("duckdb.postgres_role = 'prism_analytics'\n"
                          "prism.flush_at_wal_end = off\nprism.flush_ms = 2500\n")
         node.start()
+        node.pg("CREATE EXTENSION pg_prism CASCADE;")
+        if node.extensions:
+            node.pg("SELECT duckdb.install_extension('httpfs', 'https://extensions.duckdb.org');"
+                    "SELECT duckdb.install_extension('quack', 'https://extensions.duckdb.org');")
         node.pg("""
-            CREATE EXTENSION pg_prism CASCADE;
-            SELECT duckdb.install_extension('httpfs', 'https://extensions.duckdb.org');
-            SELECT duckdb.install_extension('quack', 'https://extensions.duckdb.org');
             CREATE TABLE sales(id bigint PRIMARY KEY, customer integer, amount bigint, memo varchar(80), active bool);
             CREATE TABLE customers(id integer PRIMARY KEY, region integer);
             CREATE TABLE heap_only(id integer PRIMARY KEY, flag integer);
@@ -107,6 +108,17 @@ def route_test(node):
         compare("subquery", "SELECT s.id FROM (SELECT id,customer FROM sales WHERE amount > 5) s "
                 "ORDER BY s.customer DESC,s.id LIMIT 2", ("WHERE", "ORDER BY", "LIMIT 2"))
         compare("integer arithmetic", "SELECT id, (amount + 1) * 2 - id FROM sales ORDER BY id", ("+", "*", "-"))
+        compare("ordinary operators bound by DuckDB",
+                "SELECT id,-amount,amount % 3,active > false FROM sales ORDER BY id", ("-", "%", ">"))
+        compare("functions bound by DuckDB",
+                "SELECT id,length(memo),reverse(memo),abs(amount),md5(memo) FROM sales ORDER BY id",
+                ("length", "reverse", "abs", "md5"))
+        compare("ordinary window function bound by DuckDB",
+                "SELECT id,lag(amount) OVER (PARTITION BY customer ORDER BY id) FROM sales ORDER BY id",
+                ("lag", "OVER"))
+        compare("ordinary aggregate bound by DuckDB", "SELECT bit_and(amount) FROM sales", ("bit_and",))
+        compare("ordering inside an aggregate",
+                "SELECT string_agg(memo, ',' ORDER BY id DESC) FROM sales", ("string_agg", "ORDER BY"))
         compare("nested unmirrored relation", "WITH t AS (SELECT id FROM heap_only) "
                 "SELECT count(*) FROM sales s JOIN t ON s.customer=t.id")
 
@@ -122,6 +134,14 @@ def route_test(node):
         custom_function = "SELECT plus_ten(id) FROM sales ORDER BY id"
         assert node.pg("SET prism.enabled=on; " + custom_function) == node.pg(custom_function)
         assert MIRROR not in node.pg("SET prism.enabled=on; " + EXPLAIN + custom_function)
+        unbound = "SELECT id,quote_ident(memo) FROM sales ORDER BY id"
+        assert node.pg("SET prism.enabled=on; " + unbound) == node.pg(unbound)
+        unbound_plan = node.pg("SET prism.enabled=on; " + EXPLAIN + unbound)
+        assert HEAP in unbound_plan and "could not start" in unbound_plan, unbound_plan
+        reject("\\set VERBOSITY verbose\nSET prism.require_mirror=on; " + unbound + ";", "55000")
+        regex_alternatives = "SELECT regexp_replace(memo, '(O|O'')', 'X') FROM sales WHERE id=2"
+        assert node.pg("SET prism.enabled=on; " + regex_alternatives) == node.pg(regex_alternatives) == "XReilly"
+        assert MIRROR not in node.pg("SET prism.enabled=on; " + EXPLAIN + regex_alternatives)
         case_sensitive_names = ('WITH "S" AS (SELECT id FROM sales), s AS (SELECT id FROM branch.sales) '
                                 'SELECT a.id,b.id FROM "S" a JOIN s b ON a.id=b.id ORDER BY a.id')
         assert node.pg("SET prism.enabled=on; " + case_sensitive_names) == "1|1\n4|4"
@@ -201,9 +221,9 @@ def route_test(node):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pg-bin", type=Path, required=True)
-    parser.add_argument("--duckdb-extension-dir", type=Path, required=True)
+    parser.add_argument("--duckdb-extension-dir", type=Path, help="override the installed Prism bundle")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="prism-routing-", dir="/tmp") as directory:
-        route_test(Node(args.pg_bin.resolve(), args.duckdb_extension_dir.resolve(),
+        route_test(Node(args.pg_bin.resolve(), args.duckdb_extension_dir and args.duckdb_extension_dir.resolve(),
                         Path(directory).resolve()))
     print("PASS: routing, pg_duckdb comparison, types, plan cache, ACLs, authorization and freshness")

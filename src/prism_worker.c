@@ -10,6 +10,7 @@
 #include "access/xlogrecovery.h"
 #include "access/xlogutils.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_extension_d.h"
 #include "catalog/pg_type_d.h"
 #include "commands/extension.h"
 #include "common/hashfn.h"
@@ -21,13 +22,16 @@
 #include "postmaster/interrupt.h"
 #include "replication/decode.h"
 #include "replication/logical.h"
+#if PG_VERSION_NUM >= 190000
 #include "replication/logicalctl.h"
+#endif
 #include "replication/output_plugin.h"
 #include "replication/slot.h"
 #include "replication/snapbuild.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
+#include "storage/lmgr.h"
 #include "storage/proc.h"
 #include "storage/waiteventset.h"
 #include "tcop/tcopprot.h"
@@ -111,6 +115,7 @@ static XLogReaderRoutine prism_wal_reader = {
 
 static duckdb_database mirror_db;
 static duckdb_connection mirror_writer;
+static int applied_duckdb_threads;
 static duckdb_appender active_appender;
 static char *quack_stop_sql;
 static PrismReadCredentials mirror_credentials;
@@ -143,16 +148,6 @@ wal_boundary(TimeLineID *timeline, bool *in_recovery)
     return *in_recovery ? GetXLogReplayRecPtr(timeline) : GetFlushRecPtr(timeline);
 }
 
-static void
-reload_worker_config(void)
-{
-    if (ConfigReloadPending)
-    {
-        ConfigReloadPending = false;
-        ProcessConfigFile(PGC_SIGHUP);
-    }
-}
-
 static uint64
 retained_wal_bytes(void)
 {
@@ -164,9 +159,9 @@ retained_wal_bytes(void)
     saved = MyReplicationSlot->last_saved_restart_lsn;
     SpinLockRelease(&MyReplicationSlot->mutex);
 
-    if (XLogRecPtrIsValid(saved) && XLogRecPtrIsValid(restart))
+    if (!XLogRecPtrIsInvalid(saved) && !XLogRecPtrIsInvalid(restart))
         restart = Min(restart, saved);
-    return XLogRecPtrIsValid(restart) && target_lsn > restart ? target_lsn - restart : 0;
+    return !XLogRecPtrIsInvalid(restart) && target_lsn > restart ? target_lsn - restart : 0;
 }
 
 static bool
@@ -215,6 +210,55 @@ run_duckdb(const char *sql)
 
     query_duckdb(sql, &result);
     duckdb_destroy_result(&result);
+}
+
+static void
+report_duckdb_threads(void)
+{
+    duckdb_result result;
+    int64 threads;
+
+    query_duckdb("SELECT current_setting('threads')", &result);
+    threads = duckdb_value_int64(&result, 0, 0);
+    duckdb_destroy_result(&result);
+    applied_duckdb_threads = prism_duckdb_threads;
+    elog(LOG, "pg_prism DuckDB threads for database %u: " INT64_FORMAT, MyDatabaseId, threads);
+}
+
+static void
+reload_worker_config(void)
+{
+    duckdb_result result;
+    duckdb_state state;
+    char sql[64];
+
+    if (!ConfigReloadPending)
+        return;
+    ConfigReloadPending = false;
+    ProcessConfigFile(PGC_SIGHUP);
+    if (prism_duckdb_threads == applied_duckdb_threads)
+        return;
+
+    if (prism_duckdb_threads == 0)
+        strlcpy(sql, "RESET GLOBAL threads", sizeof(sql));
+    else
+        snprintf(sql, sizeof(sql), "SET GLOBAL threads = %d", prism_duckdb_threads);
+    /* New DuckDB threads must inherit the same signal mask as at startup. */
+    BackgroundWorkerBlockSignals();
+    state = duckdb_query(mirror_writer, sql, &result);
+    BackgroundWorkerUnblockSignals();
+    if (state == DuckDBError)
+    {
+        char *message = pstrdup(duckdb_result_error(&result));
+
+        duckdb_destroy_result(&result);
+        ereport(WARNING, (errmsg("could not reload pg_prism DuckDB thread count"),
+                          errdetail_internal("%s", message)));
+        pfree(message);
+        return;
+    }
+    duckdb_destroy_result(&result);
+    report_duckdb_threads();
 }
 
 static void
@@ -321,9 +365,14 @@ open_mirror(void)
     if (duckdb_create_config(&config) == DuckDBError)
         ereport(ERROR, (errmsg("could not allocate pg_prism DuckDB configuration")));
 
-    state = duckdb_set_config(config, "threads", "2");
-    if (state == DuckDBSuccess)
-        state = duckdb_set_config(config, "default_null_order", "postgres");
+    state = duckdb_set_config(config, "default_null_order", "postgres");
+    if (state == DuckDBSuccess && prism_duckdb_threads > 0)
+    {
+        char threads[16];
+
+        snprintf(threads, sizeof(threads), "%d", prism_duckdb_threads);
+        state = duckdb_set_config(config, "threads", threads);
+    }
     if (state == DuckDBSuccess)
         state = duckdb_set_config(config, "extension_directory", prism_extension_directory);
     if (state == DuckDBSuccess)
@@ -344,6 +393,7 @@ open_mirror(void)
     if (duckdb_connect(mirror_db, &mirror_writer) == DuckDBError)
         ereport(ERROR, (errmsg("could not connect pg_prism writer")));
     prism_register_numeric_average(mirror_writer);
+    report_duckdb_threads();
 }
 
 static void
@@ -420,7 +470,19 @@ start_quack(void)
 static bool
 automatic_database_uninstalled(void)
 {
-    return prism_automatic_databases() && !OidIsValid(get_extension_oid("pg_prism", true));
+    for (;;)
+    {
+        Oid extension = get_extension_oid("pg_prism", true);
+
+        if (!OidIsValid(extension))
+            return prism_automatic_databases();
+
+        /* Keep DROP EXTENSION from removing the registry during this transaction. */
+        LockDatabaseObject(ExtensionRelationId, extension, 0, AccessShareLock);
+        if (get_extension_oid("pg_prism", true) == extension)
+            return false;
+        UnlockDatabaseObject(ExtensionRelationId, extension, 0, AccessShareLock);
+    }
 }
 
 static PrismSource *
@@ -763,7 +825,11 @@ valid_mirror_cell(const PrismColumn *column, const PrismCell *cell)
 static void
 copy_heap(Relation relation, const PrismSchema *schema, PrismSource *source)
 {
+#if PG_VERSION_NUM >= 190000
     TableScanDesc scan = table_beginscan(relation, GetActiveSnapshot(), 0, NULL, 0);
+#else
+    TableScanDesc scan = table_beginscan(relation, GetActiveSnapshot(), 0, NULL);
+#endif
     TupleTableSlot *slot = table_slot_create(relation, NULL);
     MemoryContext row_context = AllocSetContextCreate(CurrentMemoryContext, "pg_prism snapshot row", ALLOCSET_DEFAULT_SIZES);
     char *table = psprintf("r_%u", source->oid);
@@ -899,13 +965,25 @@ build_snapshot(void)
     bool has_registrations;
 
     StartTransactionCommand();
+    if (automatic_database_uninstalled())
+    {
+        CommitTransactionCommand();
+        proc_exit(0);
+    }
     XactIsoLevel = XACT_REPEATABLE_READ;
     XactReadOnly = true;
+#if PG_VERSION_NUM >= 190000
     CheckLogicalDecodingRequirements(false);
     ReplicationSlotCreate(slot_name, true, RS_EPHEMERAL, false, false, false, false);
     EnsureLogicalDecodingEnabled();
     init = CreateInitDecodingContext("pg_prism", NIL, true, false, InvalidXLogRecPtr,
                                      &prism_wal_reader, NULL, NULL, NULL);
+#else
+    CheckLogicalDecodingRequirements();
+    ReplicationSlotCreate(slot_name, true, RS_EPHEMERAL, false, false, false);
+    init = CreateInitDecodingContext("pg_prism", NIL, true, InvalidXLogRecPtr,
+                                     &prism_wal_reader, NULL, NULL, NULL);
+#endif
     DecodingContextFindStartpoint(init);
     RestoreTransactionSnapshot(SnapBuildInitialSnapshot(init->snapshot_builder), MyProc);
     applied_lsn = init->reader->EndRecPtr;
@@ -1587,7 +1665,11 @@ reset_decode(LogicalDecodingContext *decode)
     if (decode)
         FreeDecodingContext(decode);
     if (MyReplicationSlot)
+#if PG_VERSION_NUM >= 190000
         ReplicationSlotDropAcquired(false);
+#else
+        ReplicationSlotDropAcquired();
+#endif
     clear_pending_rows();
     rebuild_requested = false;
 }
@@ -1645,7 +1727,8 @@ wait_until_resumed(void)
         StartTransactionCommand();
         PushActiveSnapshot(GetTransactionSnapshot());
         uninstalled = automatic_database_uninstalled();
-        rebuild_generation = read_rebuild_generation();
+        if (!uninstalled)
+            rebuild_generation = read_rebuild_generation();
         PopActiveSnapshot();
         CommitTransactionCommand();
         if (uninstalled)
@@ -1730,8 +1813,18 @@ initialize_mirrors(void)
 
     target_lsn = wal_boundary(&source_timeline, &source_in_recovery);
     StartTransactionCommand();
+    if (automatic_database_uninstalled())
+    {
+        CommitTransactionCommand();
+        reset_decode(NULL);
+        proc_exit(0);
+    }
+#if PG_VERSION_NUM >= 190000
     CheckLogicalDecodingRequirements(false);
     EnsureLogicalDecodingEnabled();
+#else
+    CheckLogicalDecodingRequirements();
+#endif
     PushActiveSnapshot(GetTransactionSnapshot());
     load_initial_sources(&has_registrations);
     rebuild_generation = read_rebuild_generation();
@@ -1849,8 +1942,10 @@ prism_worker_main(Datum arg)
     snprintf(slot_name, sizeof(slot_name), "pg_prism_%u", MyDatabaseId);
     SetConfigOption("DateStyle", "ISO, YMD", PGC_USERSET, PGC_S_SESSION);
     SetConfigOption("TimeZone", "UTC", PGC_USERSET, PGC_S_SESSION);
+#if PG_VERSION_NUM >= 190000
     /* Trust our output plugin in this worker without exposing it to replication clients. */
     SetConfigOption("output_plugin_libraries", "pg_prism", PGC_SUSET, PGC_S_OVERRIDE);
+#endif
     source_in_recovery = RecoveryInProgress();
     before_shmem_exit(close_worker, 0);
     PG_TRY();

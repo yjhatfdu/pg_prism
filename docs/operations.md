@@ -1,12 +1,27 @@
 # 镜像运维
 
+[English](operations.en.md) · [快速开始](quickstart.zh.md)
+
 ## 按库启用和停用
 
-实例启动时预加载扩展后，在目标库执行 `CREATE EXTENSION pg_prism CASCADE`，再用 `prism.create_mirror(regclass)` 登记表。默认模式在首张镜像登记提交后异步启动该库的 worker，回滚的登记不会触发启动。其他数据库可以用相同的 SQL 在线启用。[SQL 启用与默认值](install.md#activate-databases-through-sql)
+实例启动时预加载扩展后，在目标库执行 `CREATE EXTENSION pg_prism CASCADE`，再用 `prism.create_mirror(regclass)` 登记表。默认模式在首张镜像登记提交后异步启动该库的 worker，回滚的登记不会触发启动。其他数据库可以用相同的 SQL 在线启用。[SQL 启用与默认值](install.zh.md#通过-sql-按库启用)
 
 同库的镜像共享 worker、DuckDB 文件 `prism_<数据库 OID>.duckdb` 和一个自动分配端口的 Quack 服务。镜像登记、逻辑槽、同步水位、重建请求和状态视图都按数据库隔离。
 
-取消最后一张镜像登记后，worker 释放逻辑槽并等待后续登记。在自动启用模式下，`DROP EXTENSION pg_prism` 提交后，当前库的 worker 停止，逻辑槽释放，本地镜像文件仍保留。删除数据库前可先卸载扩展，并通过 `pg_replication_slots` 确认对应的槽已经释放。
+取消最后一张镜像登记后，worker 释放逻辑槽并等待后续登记。`DROP EXTENSION pg_prism` 会等待当前库 worker 完成正在进行的镜像元数据事务。在自动启用模式下，卸载提交后当前库的 worker 停止，逻辑槽释放，本地镜像文件仍保留。删除数据库前可先卸载扩展，并通过 `pg_replication_slots` 确认对应的槽已经释放。
+
+按库自动启用管理镜像 worker 的生命周期。按代价自动选路是独立的试验性会话选项，`prism.cost_based_routing` 默认 `off`。[查询路由](query-routing.md)
+
+### DuckDB 线程数
+
+`prism.duckdb_threads` 是实例设置，各数据库的镜像 worker 分别把它应用到自己的 DuckDB。默认 `0` 让 DuckDB 按运行环境选择线程数。正整数指定每库的线程预算。多库并行运行时共享宿主 CPU。
+
+```sql
+ALTER SYSTEM SET prism.duckdb_threads = 6;
+SELECT pg_reload_conf();
+```
+
+已运行的 worker 在处理配置重载时原地调整线程数，继续使用现有 Quack 服务、镜像和逻辑槽。worker 在启动和应用变更后记录本库实际的 DuckDB 线程数。`ALTER SYSTEM RESET prism.duckdb_threads` 后再次 reload 可恢复默认行为。 [DuckDB 配置说明](https://duckdb.org/docs/2.0/configuration/overview)
 
 ## 状态与磁盘用量
 
@@ -44,7 +59,7 @@ ORDER BY checkpointed_data_bytes DESC NULLS LAST;
 
 ## 还原与重建
 
-镜像源表以 `regclass` 记录。正常 `pg_dump` 会通过扩展配置表导出仍存在的源表登记，`pg_restore` 因而可以按关系名解析到目标库的 OID。目标实例预加载扩展并使用自动启用模式时，登记导入后会自动启动 worker、创建本地槽并构建 DuckDB 镜像。使用固定列表的实例仍由 `prism.database` 或 `prism.databases` 决定启动哪些库。[安装与迁移](install.md#upgrade-an-existing-instance)
+镜像源表以 `regclass` 记录。正常 `pg_dump` 会通过扩展配置表导出仍存在的源表登记，`pg_restore` 因而可以按关系名解析到目标库的 OID。目标实例预加载扩展并使用自动启用模式时，登记导入后会自动启动 worker、创建本地槽并构建 DuckDB 镜像。使用固定列表的实例仍由 `prism.database` 或 `prism.databases` 决定启动哪些库。[安装与迁移](install.zh.md#升级现有实例)
 
 `prism.rebuild_mirror(regclass)` 只重建本节点的指定表，沿用现有槽和 Quack 服务。等该表 `state = 'ready'` 且 `rebuild_pending = false` 后可以使用重建后的镜像。
 
@@ -63,7 +78,7 @@ SELECT prism.rebuild_mirrors();
 
 在每个备库节点安装并预加载配套扩展，开启 `hot_standby_feedback`。主库上的物理复制槽可在连接中断期间保留备库逻辑解码所需的目录行。备库重放镜像登记及启用信息后，由本地 worker 创建逻辑槽并使用配对的 Heap 快照构建镜像。默认镜像目录位于 PGDATA 旁，DuckDB 文件由各节点独立维护。主库在线启用新数据库后，已运行的备库也会在重放登记后启动该库的 worker。[PG 19 备库逻辑解码](https://www.postgresql.org/docs/19/logicaldecoding-explanation.html#LOGICALDECODING-REPLICATION-SLOTS)
 
-在主库通过 `SHOW effective_wal_level` 可确认逻辑解码是否已启用。主库采用 `wal_level = replica` 时，最后一个有效逻辑槽被删除或失效会关闭逻辑解码，并使备库上的逻辑槽失效。主库空闲时，备库建槽可能处于 `building`，可在主库运行 `SELECT pg_log_standby_snapshot();` 提供所需的运行中事务信息。备库提升后，worker 在新 WAL 时间线上重新建立镜像。[PG 19 逻辑解码行为](https://www.postgresql.org/docs/19/logicaldecoding-explanation.html)
+PG 18 主库需要设置 `wal_level = logical` 并重启，可用 `SHOW wal_level` 确认。PG 19 可用 `SHOW effective_wal_level` 检查当前级别。PG 19 主库采用 `wal_level = replica` 时，最后一个有效逻辑槽被删除或失效会关闭逻辑解码，并使备库上的逻辑槽失效。主库空闲时，备库建槽可能一直处于 `building`，可在主库运行 `SELECT pg_log_standby_snapshot();` 提供所需的运行中事务信息。备库提升后，worker 在新 WAL 时间线上重新建立镜像。[PG 18 WAL 配置](https://www.postgresql.org/docs/18/runtime-config-wal.html) · [PG 19 逻辑解码行为](https://www.postgresql.org/docs/19/logicaldecoding-explanation.html)
 
 ### 持久槽和 WAL 上限
 
@@ -125,7 +140,7 @@ Worker 根据 PostgreSQL OID 绑定源表，每张镜像的内部名称为 `pris
 | 1 | 10 ms | 9 ms | 8 ms | 9 ms |
 | 10000 | 10 ms | 18 ms | 30 ms | 15 ms |
 
-安装完成后可运行隔离集群验收。`test/sql_activation.py` 使用 PG 19 默认 WAL 配置验证双库在线启用、重启恢复、dump/restore、卸载清理和物理热备在线发现。
+安装完成后可在仓库根目录运行隔离集群验收。`test/sql_activation.py` 在 PG 18 上设置 `wal_level = logical`，在 PG 19 上使用默认 WAL 配置，验证双库在线启用、重启恢复、dump/restore、卸载清理和物理热备在线发现。
 
 ```sh
 python3 test/smoke.py --pg-bin /path/to/pg19/bin \

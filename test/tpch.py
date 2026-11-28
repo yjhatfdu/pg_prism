@@ -34,11 +34,11 @@ def mirror_result(node, query, mirror_sql=None, *, filters=None, show_null=False
 def check_expression_boundaries(node):
     node.pg("""
         CREATE TABLE expression_fixture(id int PRIMARY KEY, amount numeric(15,2),
-                                        label varchar(12), day date);
+                                        label varchar(12), day date, event_at timestamp);
         INSERT INTO expression_fixture VALUES
-            (1, 1.00, 'a', DATE '0001-01-01 BC'),
-            (2, 1.01, 'b', DATE '2024-01-01'),
-            (3, NULL, NULL, NULL);
+            (1, 1.00, 'a', DATE '0001-01-01 BC', TIMESTAMP '2024-01-01 01:02:03.123456'),
+            (2, 1.01, 'b', DATE '2024-01-01', TIMESTAMP '2024-01-01 20:15:59.000001'),
+            (3, NULL, NULL, NULL, NULL);
         SELECT prism.create_mirror('expression_fixture');
     """)
     wait_for(lambda: node.pg("SELECT state FROM prism.status "
@@ -49,6 +49,10 @@ def check_expression_boundaries(node):
         "SELECT avg(id::smallint), avg(id), avg(id::bigint) FROM expression_fixture WHERE id <= 2;",
         "SELECT sum(amount)/3.0, sum(amount)*0.0001000000 FROM expression_fixture;",
         "SELECT id, EXTRACT(YEAR FROM day), day >= DATE '0001-01-01 BC' "
+        "FROM expression_fixture ORDER BY id;",
+        "SELECT id, EXTRACT(MINUTE FROM event_at), date_trunc('minute', event_at) "
+        "FROM expression_fixture ORDER BY id;",
+        "SELECT id, regexp_replace(label || E'\\nmore', '^(.+)$', 'matched') "
         "FROM expression_fixture ORDER BY id;",
         "SELECT id, label IN ('b', NULL), label NOT IN ('a', NULL), "
         "CASE label WHEN 'b' THEN 2 ELSE 1 END FROM expression_fixture ORDER BY id;",
@@ -113,7 +117,8 @@ def check_predicate_averages(node):
             (11, 6, 9.99999999999999999999, NULL),
             (12, 6, 10.00000000000000000000, NULL),
             (13, 7, -2.00, NULL),
-            (14, 7, 2.00, NULL);
+            (14, 7, 2.00, NULL),
+            (15, 8, 1.00000000000000000000, NULL);
         CREATE TABLE average_widths(id int PRIMARY KEY, small numeric(4,2),
                                     medium numeric(9,2), wide numeric(38,30));
         INSERT INTO average_widths
@@ -155,6 +160,21 @@ def check_predicate_averages(node):
     edge = "SELECT avg(amount) = 1.00000000000000000001 FROM average_fixture WHERE grp = 1;"
     assert mirror_result(node, edge, REMOTE_AVERAGE) == node.pg(edge) == "t"
 
+    sorted_averages = (
+        "SELECT grp,avg(amount) AS mean FROM average_fixture WHERE grp <> 5 "
+        "GROUP BY grp ORDER BY mean DESC NULLS LAST, grp DESC;",
+        "SELECT grp FROM average_fixture WHERE grp <> 5 "
+        "GROUP BY grp ORDER BY avg(amount) DESC NULLS LAST, grp;",
+        "SELECT grp,avg(DISTINCT id) FILTER (WHERE grp < 4) AS mean "
+        "FROM average_fixture GROUP BY grp ORDER BY 2 DESC NULLS LAST, grp;",
+        # Equal means with different SUM/COUNT pairs must use the next key.
+        "SELECT grp,avg(CASE WHEN grp = 4 THEN 8 ELSE 4 END) AS mean "
+        "FROM average_fixture WHERE grp IN (1, 2, 4) AND id <> 5 "
+        "GROUP BY grp ORDER BY mean, grp;",
+    )
+    for query in sorted_averages:
+        assert mirror_result(node, query, "system.main.prism_pg_numeric_avg(") == node.pg(query), query
+
     overflows = (
         "SELECT avg(amount) > 0 FROM average_fixture WHERE grp = 5;",
         "SELECT avg(tiny) > 0 FROM average_fixture WHERE grp = 5;",
@@ -168,7 +188,7 @@ def check_predicate_averages(node):
             assert "55000" in str(error) and "not eligible for mirror" not in str(error), str(error)
         else:
             raise AssertionError(f"required mirror mode accepted an unrepresentable decimal: {query}")
-    print("PASS: exact AVG predicates, NULLs, generic-plan binding and checked overflow", flush=True)
+    print("PASS: exact AVG predicates and sorting, NULLs, generic-plan binding and checked overflow", flush=True)
 
 
 def check_q17_with_sales(node, query):

@@ -1,0 +1,64 @@
+name: Build and test packages
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: PostgreSQL ${{ matrix.postgres }} / ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ['19.0', '18.0']
+        platform: [darwin-arm64, linux-amd64, linux-arm64]
+        include:
+          - platform: darwin-arm64
+            runner: macos-26
+          - platform: linux-amd64
+            runner: ubuntu-24.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y build-essential bison flex liblz4-dev zlib1g-dev pkg-config perl python3
+
+      - name: Install build dependencies on macOS
+        if: runner.os == 'macOS'
+        run: |
+          brew install bison lz4 pkgconf
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "PKG_CONFIG_PATH=$(brew --prefix lz4)/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Build, stage and test the package
+        env:
+          PG_VERSION: ${{ matrix.postgres }}
+        run: tools/build-package.sh "$PG_VERSION" "$RUNNER_TEMP/prism-build"
+
+      - name: Upload build and test logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: logs-pg${{ matrix.postgres }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/prism-build/logs/
+          if-no-files-found: ignore
+
+      - name: Upload the tested package and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pg_prism-pg${{ matrix.postgres }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/prism-build/artifacts/
+          if-no-files-found: error

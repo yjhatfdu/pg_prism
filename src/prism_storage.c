@@ -1,5 +1,7 @@
 #include "postgres.h"
 
+#include "commands/dbcommands.h"
+
 #include <sys/stat.h>
 
 #include "fmgr.h"

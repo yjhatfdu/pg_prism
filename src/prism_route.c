@@ -4,6 +4,8 @@
 #include "access/transam.h"
 #include "access/xact.h"
 #include "catalog/catalog.h"
+#include "catalog/pg_namespace_d.h"
+#include "catalog/pg_proc_d.h"
 #include "catalog/pg_type_d.h"
 #include "commands/explain.h"
 #include "commands/explain_format.h"
@@ -19,11 +21,15 @@
 #include "nodes/miscnodes.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
+#include "optimizer/pathnode.h"
+#include "optimizer/paths.h"
 #include "optimizer/planner.h"
 #include "parser/parse_oper.h"
+#include "parser/scansup.h"
 #include "tcop/dest.h"
 #include "tcop/pquery.h"
 #include "utils/builtins.h"
+#include "utils/datetime.h"
 #include "utils/fmgroids.h"
 #include "utils/datum.h"
 #include "utils/guc.h"
@@ -37,6 +43,7 @@
 #include "utils/tuplestore.h"
 
 #include "pg_prism.h"
+#include "prism_cost.h"
 #include "prism_explain.h"
 
 #define PRISM_SCAN_NAME "PrismMirrorScan"
@@ -51,6 +58,7 @@ typedef struct PrismQuery
     List *names;
     List *numeric_outputs;
     List *numeric_averages;
+    int relation_occurrences;
     bool has_parameters;
 } PrismQuery;
 
@@ -64,11 +72,22 @@ typedef struct PrismBindings
 typedef struct PgDuckdbPrismExecutor
 {
     bool (*allowed)(void);
+    bool (*statement_allowed)(Query *);
     char *(*deparse)(Query *, List *, List *);
     void *(*start)(CustomScanState *, const char *);
     bool (*fetch)(void *, TupleTableSlot **);
     void (*finish)(void *);
 } PgDuckdbPrismExecutor;
+
+typedef struct PrismPlanningCandidate
+{
+    Query *parse;
+    Query *remote_query;
+    const PrismQuery *route;
+    List *numeric_targets;
+    const PgDuckdbPrismExecutor *api;
+    bool path_costed;
+} PrismPlanningCandidate;
 
 typedef struct PrismRouteScan
 {
@@ -78,6 +97,8 @@ typedef struct PrismRouteScan
     MemoryContextCallback cleanup;
     const PgDuckdbPrismExecutor *api;
     const char *fallback_reason;
+    const char *sql;
+    TupleTableSlot *mirror_input;
     void *remote;
     Jsonb *duckdb_plan;
     bool profile_remote;
@@ -89,10 +110,18 @@ typedef struct PrismRouteScan
 
 static bool prism_enabled;
 static bool prism_require_mirror;
+static bool prism_cost_based_routing;
+static bool prism_cost_backend_warm;
+static double prism_cost_pg_units_per_ms;
+static double prism_cost_pg_index_heap_tuple_us;
+static double prism_cost_warm_startup_ms;
+static double prism_cost_cold_startup_ms;
 static int prism_max_lag_bytes;
 static char *prism_min_lsn_setting;
 static XLogRecPtr prism_min_lsn;
 static planner_hook_type previous_planner;
+static create_upper_paths_hook_type previous_upper_paths;
+static PrismPlanningCandidate *planning_candidate;
 static ExecutorStart_hook_type previous_start;
 static ExecutorRun_hook_type previous_run;
 static unsigned int executor_depth;
@@ -180,24 +209,21 @@ static bool
 comparison_supported(Oid operator, Oid left, Oid right, Oid collation)
 {
     const char *name;
+    bool order;
 
-    if (operator >= FirstGenbkiObjectId)
+    if (operator >= FirstNormalObjectId)
         return false;
     name = get_opname(operator);
     if (!name)
         return false;
-    if (strcmp(name, "=") == 0 || strcmp(name, "<>") == 0)
-        return (text_type(left) && text_type(right) && compatible_collation(collation, false)) ||
-            (integer_type(left) && integer_type(right)) ||
-            (left == right && value_type(left) && !text_type(left));
-    if (strcmp(name, "<") != 0 && strcmp(name, "<=") != 0 &&
+    order = strcmp(name, "=") != 0 && strcmp(name, "<>") != 0;
+    if (order && strcmp(name, "<") != 0 && strcmp(name, "<=") != 0 &&
         strcmp(name, ">") != 0 && strcmp(name, ">=") != 0)
         return false;
     if (text_type(left) && text_type(right))
-        return compatible_collation(collation, true);
+        return compatible_collation(collation, order);
     return (integer_type(left) && integer_type(right)) ||
-        (left == right && (left == NUMERICOID || left == DATEOID ||
-                           left == TIMESTAMPOID || left == TIMESTAMPTZOID));
+        (left == right && value_type(left) && !text_type(left));
 }
 
 static bool
@@ -211,89 +237,135 @@ comparison_expression_supported(OpExpr *expression)
 static bool
 operator_supported(OpExpr *op)
 {
-    Oid function;
-    Oid left;
-    Oid right;
-    const char *name;
+    Oid function = get_opcode(op->opno);
 
     /* A user-defined operator can reuse the name of a built-in operator. */
-    if (op->opno >= FirstGenbkiObjectId || list_length(op->args) != 2)
+    if (op->opno >= FirstNormalObjectId || !value_type(op->opresulttype))
         return false;
-    function = get_opcode(op->opno);
-    left = exprType(linitial(op->args));
-    right = exprType(lsecond(op->args));
+    /* Division/power can change integer and numeric semantics. */
+    if (strcmp(get_opname(op->opno), "/") == 0 || function == F_NUMERIC_POWER)
+        return false;
     if (op->opresulttype == BOOLOID)
     {
         if (function == F_TEXTLIKE || function == F_TEXTNLIKE)
             return compatible_collation(op->inputcollid, false);
         return comparison_expression_supported(op);
     }
-    if (function == F_NUMERIC_ADD || function == F_NUMERIC_SUB || function == F_NUMERIC_MUL ||
-        function == F_TEXTCAT)
-        return true;
-    if (!integer_type(left) || !integer_type(right) || !integer_type(op->opresulttype))
-        return false;
-    name = get_opname(op->opno);
-    return name && (strcmp(name, "+") == 0 || strcmp(name, "-") == 0 || strcmp(name, "*") == 0);
+    return !OidIsValid(op->inputcollid) || compatible_collation(op->inputcollid, false);
+}
+
+/* Let pg_duckdb and DuckDB resolve ordinary calls. A shared worker cannot
+ * resolve PostgreSQL UDFs or reproduce backend-local function state. */
+static bool
+worker_function(Oid function, Oid result)
+{
+    return function < FirstNormalObjectId &&
+        get_func_namespace(function) == PG_CATALOG_NAMESPACE &&
+        func_volatile(function) == PROVOLATILE_IMMUTABLE && value_type(result);
 }
 
 static bool
-aggregate_supported(Oid function, Oid collation)
+regular_aggregate(Oid function, Oid result, Oid collation)
 {
-    switch (function)
+    const char *name;
+
+    if (!worker_function(function, result))
+        return false;
+    name = get_func_name(function);
+    /* AVG needs exact division. DuckDB's variance/stddev use doubles. */
+    if (strcmp(name, "avg") == 0 ||
+        (result == NUMERICOID && (strncmp(name, "var", 3) == 0 || strncmp(name, "stddev", 6) == 0)))
+        return false;
+    if (strcmp(name, "min") == 0 || strcmp(name, "max") == 0)
+        return !text_type(result) || compatible_collation(collation, true);
+    return true;
+}
+
+static char *
+text_constant(Node *node)
+{
+    return IsA(node, Const) && !castNode(Const, node)->constisnull ?
+        TextDatumGetCString(castNode(Const, node)->constvalue) : NULL;
+}
+
+static bool
+regex_replace_supported(FuncExpr *function)
+{
+    const char *pattern = text_constant(lsecond(function->args));
+    const char *replacement = text_constant(lthird(function->args));
+    bool character_class = false;
+    int captures = 0;
+
+    if (!pattern || !replacement || !compatible_collation(function->inputcollid, true))
+        return false;
+    /* RE2 and PostgreSQL ARE disagree on alternative selection, lazy
+     * matching, character classes and escapes. Use common literal patterns. */
+    for (const char *p = pattern; *p; ++p)
     {
-        case F_COUNT_ANY:
-        case F_COUNT_:
-        case F_SUM_INT8:
-        case F_SUM_INT4:
-        case F_SUM_INT2:
-        case F_MIN_INT8:
-        case F_MIN_INT4:
-        case F_MIN_INT2:
-        case F_MAX_INT8:
-        case F_MAX_INT4:
-        case F_MAX_INT2:
-        case F_SUM_NUMERIC:
-        case F_MIN_NUMERIC:
-        case F_MAX_NUMERIC:
-        case F_MIN_DATE:
-        case F_MAX_DATE:
-        case F_MIN_TIMESTAMP:
-        case F_MAX_TIMESTAMP:
-        case F_MIN_TIMESTAMPTZ:
-        case F_MAX_TIMESTAMPTZ:
-        case F_BOOL_AND:
-        case F_BOOL_OR:
-            return true;
-        case F_MIN_TEXT:
-        case F_MAX_TEXT:
-            return compatible_collation(collation, true);
-        default:
+        if (*p == '\\')
+        {
+            if (!*++p || !strchr(".^$*+?()[]{}|\\", *p))
+                return false;
+        }
+        else if (*p == '[')
+        {
+            if (character_class || p[1] == ']' || (p[1] == '^' && p[2] == ']'))
+                return false;
+            character_class = true;
+        }
+        else if (*p == ']')
+            character_class = false;
+        else if (!character_class && *p == '(')
+        {
+            if (p[1] == '?' && p[2] != ':')
+                return false;
+            captures += p[1] != '?';
+        }
+        else if (!character_class &&
+                 (*p == '|' || (*p == '?' && p > pattern && strchr("*+?}", p[-1]))))
             return false;
     }
+    for (const char *p = replacement; *p; ++p)
+        if (*p == '\\')
+        {
+            ++p;
+            if (*p != '\\' && (*p < '1' || *p > '9' || *p - '0' > captures))
+                return false;
+        }
+    return true;
 }
 
 static bool
 scalar_function_supported(FuncExpr *function)
 {
+    if (!worker_function(function->funcid, function->funcresulttype) || function->funcretset)
+        return false;
+    if (OidIsValid(function->inputcollid) && !compatible_collation(function->inputcollid, false))
+        return false;
+
+    /* Keep length and formatting casts in the originating backend. */
+    if (function->funcformat == COERCE_IMPLICIT_CAST || function->funcformat == COERCE_EXPLICIT_CAST)
+    {
+        Oid input = exprType(linitial(function->args));
+
+        return (integer_type(input) || input == NUMERICOID) &&
+            (integer_type(function->funcresulttype) || function->funcresulttype == NUMERICOID);
+    }
+
     switch (function->funcid)
     {
-        case F_INT8_INT4:
-        case F_INT8_INT2:
-        case F_INT4_INT8:
-        case F_INT4_INT2:
-        case F_INT2_INT8:
-        case F_INT2_INT4:
-        case F_NUMERIC_INT2:
-        case F_NUMERIC_INT4:
-        case F_NUMERIC_INT8:
-            return true;
         case F_EXTRACT_TEXT_DATE:
+        case F_EXTRACT_TEXT_TIMESTAMP:
         {
-            Node *field = linitial(function->args);
+            const char *field = text_constant(linitial(function->args));
+            int unit;
 
-            return IsA(field, Const) && !castNode(Const, field)->constisnull &&
-                pg_strcasecmp(TextDatumGetCString(castNode(Const, field)->constvalue), "year") == 0;
+            if (!field || DecodeUnits(0, downcase_identifier(field, strlen(field), false, false), &unit) != UNITS)
+                return false;
+            /* Date parts with fractional values or different BC numbering
+             * need separate conversions. DATE has no time of day. */
+            return unit == DTK_YEAR || (unit >= DTK_DAY && unit <= DTK_QUARTER) ||
+                (function->funcid == F_EXTRACT_TEXT_TIMESTAMP && (unit == DTK_HOUR || unit == DTK_MINUTE));
         }
         case F_SUBSTRING_TEXT_INT4:
         case F_SUBSTRING_TEXT_INT4_INT4:
@@ -309,8 +381,25 @@ scalar_function_supported(FuncExpr *function)
                 (!length || (IsA(length, Const) && !castNode(Const, length)->constisnull &&
                               DatumGetInt32(castNode(Const, length)->constvalue) >= 0));
         }
-        default:
+        case F_REGEXP_REPLACE_TEXT_TEXT_TEXT:
+            return regex_replace_supported(function);
+        case F_LOWER_TEXT:
+        case F_UPPER_TEXT:
+        case F_INITCAP:
+        case F_CASEFOLD:
+        case F_DIV:
+        case F_POWER_NUMERIC_NUMERIC:
+        case F_SQRT_NUMERIC:
+        case F_EXP_NUMERIC:
+        case F_LN_NUMERIC:
+        case F_LOG_NUMERIC:
+        case F_LOG_NUMERIC_NUMERIC:
+            /* Locale-sensitive case mapping and exact numeric math can
+             * differ even if DuckDB binds the enclosing expression. */
             return false;
+        default:
+            /* Other PG regular expression functions use ARE semantics. */
+            return strncmp(get_func_name(function->funcid), "regexp_", 7) != 0;
     }
 }
 
@@ -359,18 +448,58 @@ array_comparison_supported(ScalarArrayOpExpr *expression)
 }
 
 static bool
-numeric_output(Node *expression)
+numeric_average(Oid function)
 {
-    if (IsA(expression, OpExpr))
-        return get_opcode(castNode(OpExpr, expression)->opno) == F_NUMERIC_DIV;
-    if (IsA(expression, Aggref))
-    {
-        Oid function = castNode(Aggref, expression)->aggfnoid;
+    return function == F_AVG_NUMERIC || function == F_AVG_INT2 ||
+        function == F_AVG_INT4 || function == F_AVG_INT8;
+}
 
-        return function == F_AVG_NUMERIC || function == F_AVG_INT2 ||
-            function == F_AVG_INT4 || function == F_AVG_INT8;
-    }
+static bool
+remote_average(Aggref *agg)
+{
+    Expr *arg;
+
+    if (!numeric_average(agg->aggfnoid) || list_length(agg->args) != 1)
+        return false;
+    if (agg->aggfnoid != F_AVG_NUMERIC)
+        return true;
+    arg = linitial_node(TargetEntry, agg->args)->expr;
+    /* A fixed input scale makes DuckDB SUM's scale match PG's. */
+    return IsA(arg, Var) && castNode(Var, arg)->vartypmod >= VARHDRSZ;
+}
+
+static bool
+sort_reference(List *clauses, Index ref)
+{
+    foreach_node(SortGroupClause, clause, clauses)
+        if (clause->tleSortGroupRef == ref)
+            return true;
     return false;
+}
+
+static bool
+finish_numeric_output(Query *query, TargetEntry *entry)
+{
+    Index ref = entry->ressortgroupref;
+
+    if (entry->resjunk)
+        return false;
+    if (!ref && IsA(entry->expr, OpExpr))
+        return get_opcode(castNode(OpExpr, entry->expr)->opno) == F_NUMERIC_DIV;
+    if (!IsA(entry->expr, Aggref) || !numeric_average(castNode(Aggref, entry->expr)->aggfnoid))
+        return false;
+    if (!ref)
+        return true;
+    /* ORDER BY uses the remote numeric key. Other clauses can observe the
+     * column itself, which is a pair of operands until PG finalizes it. */
+    if (!remote_average(castNode(Aggref, entry->expr)) ||
+        !sort_reference(query->sortClause, ref) ||
+        sort_reference(query->distinctClause, ref) || sort_reference(query->groupClause, ref))
+        return false;
+    foreach_node(WindowClause, window, query->windowClause)
+        if (sort_reference(window->partitionClause, ref) || sort_reference(window->orderClause, ref))
+            return false;
+    return true;
 }
 
 static void
@@ -381,14 +510,8 @@ allow_numeric_averages(Node *node, PrismQuery *route)
     {
         Aggref *agg = castNode(Aggref, node);
 
-        if (agg->aggfnoid == F_AVG_NUMERIC && list_length(agg->args) == 1)
-        {
-            Expr *arg = linitial_node(TargetEntry, agg->args)->expr;
-
-            /* A fixed input scale makes DuckDB SUM's scale match PG's. */
-            if (IsA(arg, Var) && castNode(Var, arg)->vartypmod >= VARHDRSZ)
-                route->numeric_averages = lappend(route->numeric_averages, agg);
-        }
+        if (remote_average(agg))
+            route->numeric_averages = lappend(route->numeric_averages, agg);
     }
     else if (IsA(node, OpExpr))
     {
@@ -496,6 +619,7 @@ source_supported(PrismQuery *route, RangeTblEntry *rte)
 
     /* Keep qualifiers in the converted SQL after changing the relation name.
      * ONLY is redundant for the standalone tables admitted above. */
+    route->relation_occurrences++;
     if (!rte->alias)
         rte->alias = makeAlias(rte->eref->aliasname, NIL);
     rte->inh = true;
@@ -534,6 +658,14 @@ route_unsupported(Node *node, PrismQuery *route)
                     window->frameOptions & (FRAMEOPTION_EXCLUDE_CURRENT_ROW |
                                             FRAMEOPTION_EXCLUDE_GROUP | FRAMEOPTION_EXCLUDE_TIES))
                     return true;
+            }
+            foreach_node(SortGroupClause, sort, query->sortClause)
+            {
+                TargetEntry *entry = get_sortgroupclause_tle(sort, query->targetList);
+
+                if (entry->resjunk && IsA(entry->expr, Aggref) &&
+                    remote_average(castNode(Aggref, entry->expr)))
+                    route->numeric_averages = lappend(route->numeric_averages, entry->expr);
             }
             return query_tree_walker(query, route_unsupported, route, QTW_EXAMINE_RTES_BEFORE);
         }
@@ -636,9 +768,10 @@ route_unsupported(Node *node, PrismQuery *route)
         {
             Aggref *agg = castNode(Aggref, node);
 
-            if ((!aggregate_supported(agg->aggfnoid, agg->inputcollid) &&
+            if ((!regular_aggregate(agg->aggfnoid, agg->aggtype, agg->inputcollid) &&
                  !list_member_ptr(route->numeric_outputs, node) &&
-                 !list_member_ptr(route->numeric_averages, node)) || agg->aggorder || agg->aggdirectargs ||
+                 !list_member_ptr(route->numeric_averages, node)) || agg->aggdirectargs ||
+                !sort_groups_supported(agg->aggorder, agg->args, true) ||
                 !sort_groups_supported(agg->aggdistinct, agg->args, false))
                 return true;
             break;
@@ -647,9 +780,8 @@ route_unsupported(Node *node, PrismQuery *route)
         {
             WindowFunc *window = castNode(WindowFunc, node);
 
-            if (window->winagg ? !aggregate_supported(window->winfnoid, window->inputcollid) :
-                (window->winfnoid != F_ROW_NUMBER && window->winfnoid != F_RANK_ &&
-                 window->winfnoid != F_DENSE_RANK_))
+            if (window->winagg ? !regular_aggregate(window->winfnoid, window->wintype, window->inputcollid) :
+                !worker_function(window->winfnoid, window->wintype))
                 return true;
             break;
         }
@@ -693,12 +825,27 @@ route_unsupported(Node *node, PrismQuery *route)
 }
 
 static PlannedStmt *
+prism_standard_plan(Query *parse, const char *query_string, int cursor_options,
+                    ParamListInfo params, ExplainState *explain)
+{
+#if PG_VERSION_NUM >= 190000
+    return standard_planner(parse, query_string, cursor_options, params, explain);
+#else
+    return standard_planner(parse, query_string, cursor_options, params);
+#endif
+}
+
+static PlannedStmt *
 original_plan(Query *parse, const char *query_string, int cursor_options,
               ParamListInfo params, ExplainState *explain)
 {
     if (previous_planner)
+#if PG_VERSION_NUM >= 190000
         return previous_planner(parse, query_string, cursor_options, params, explain);
-    return standard_planner(parse, query_string, cursor_options, params, explain);
+#else
+        return previous_planner(parse, query_string, cursor_options, params);
+#endif
+    return prism_standard_plan(parse, query_string, cursor_options, params, explain);
 }
 
 static bool
@@ -862,24 +1009,247 @@ route_output(List *requested, List *native, List **output, List **scan_tlist)
     return position > 0 && !nc;
 }
 
+static Plan *
+plan_costed_path(PlannerInfo *root, RelOptInfo *rel, CustomPath *path, List *tlist,
+                 List *clauses, List *plans)
+{
+    CustomScan *scan = makeNode(CustomScan);
+
+    scan->methods = &route_methods;
+    scan->custom_private = path->custom_private;
+    scan->custom_plans = plans;
+    scan->custom_scan_tlist = copyObject(tlist);
+    scan->scan.plan.targetlist = tlist;
+    return &scan->scan.plan;
+}
+
+static const CustomPathMethods cost_path_methods = {
+    .CustomName = PRISM_SCAN_NAME,
+    .PlanCustomPath = plan_costed_path,
+};
+
+static double
+route_setup_ms(void)
+{
+    return prism_cost_backend_warm ? prism_cost_warm_startup_ms : prism_cost_cold_startup_ms;
+}
+
+static double
+route_cost_units(double ms)
+{
+    /* Prefer the native plan when the estimates are close. */
+    return ms * prism_cost_pg_units_per_ms * 1.15;
+}
+
+static List *
+route_private(const PrismPlanningCandidate *candidate, const char *sql)
+{
+    const PrismQuery *route = candidate->route;
+    Node *statement = route->has_parameters ? (Node *) candidate->remote_query :
+        (Node *) makeString((char *) sql + strspn(sql, " \t\r\n\f"));
+
+    return copyObject(list_make4(statement, route->sources, route->mirror_oids,
+                                 candidate->numeric_targets));
+}
+
+static List *
+cost_details(const PrismCost *cost, double native_cost, const char *method)
+{
+    return list_make4(makeFloat(psprintf("%.17g", cost->projected_bytes)),
+                      makeFloat(psprintf("%.17g", cost->total_ms)),
+                      makeFloat(psprintf("%.17g", native_cost)), makeString(pstrdup(method)));
+}
+
+static void
+add_costed_path(PlannerInfo *root, UpperRelationKind stage, RelOptInfo *input,
+                RelOptInfo *output, void *extra)
+{
+    PrismPlanningCandidate *candidate = planning_candidate;
+    const PrismQuery *route;
+    const Query *query;
+    Path *native = NULL;
+    CustomPath *path;
+    PrismCost cost;
+    const char *sql = NULL;
+    double startup;
+    double total;
+    ListCell *lc;
+
+    if (previous_upper_paths)
+        previous_upper_paths(root, stage, input, output, extra);
+    if (!candidate || stage != UPPERREL_FINAL || root->parent_root ||
+        root->parse != candidate->parse || root->init_plans || root->glob->subplans)
+        return;
+
+    query = candidate->remote_query;
+    if (query->cteList || query->setOperations || query->hasWindowFuncs)
+        return;
+    route = candidate->route;
+    /* A join removed by PostgreSQL can still be present in the remote SQL. */
+    if (!root->processed_tlist || route->relation_occurrences != bms_num_members(root->all_baserels))
+        return;
+    foreach(lc, output->pathlist)
+    {
+        Path *contender = lfirst(lc);
+
+        if (!contender->param_info &&
+            (!native || compare_path_costs(contender, native, TOTAL_COST) < 0))
+            native = contender;
+    }
+
+    if (!native || !prism_estimate_cost(root, native,
+                                       ((FinalPathExtraData *) extra)->limit_tuples,
+                                       route_setup_ms(), &cost))
+        return;
+
+    candidate->path_costed = true;
+    startup = route_cost_units(cost.startup_ms);
+    total = route_cost_units(cost.total_ms);
+    if (!native->disabled_nodes && native->startup_cost <= startup && native->total_cost <= total)
+        return;
+
+    if (!route->has_parameters)
+    {
+        sql = candidate->api->deparse(candidate->remote_query, route->mirror_oids,
+                                      candidate->numeric_targets);
+        if (!sql)
+            return;
+    }
+
+    path = makeNode(CustomPath);
+    path->path.pathtype = T_CustomScan;
+    path->path.parent = output;
+    path->path.pathtarget = native->pathtarget;
+    path->path.rows = native->rows;
+    path->path.pathkeys = root->sort_pathkeys;
+    path->path.startup_cost = startup;
+    path->path.total_cost = total;
+    path->custom_paths = list_make1(native);
+    path->custom_private = lappend(route_private(candidate, sql),
+                                   cost_details(&cost, native->total_cost, "Upper paths"));
+    path->methods = &cost_path_methods;
+
+    /*
+     * FINAL paths are ranked by set_cheapest after this hook. Preserve the
+     * native path here since add_path can free a dominated fallback path.
+     */
+    output->pathlist = lappend(output->pathlist, path);
+}
+
+static bool
+wrap_mirror_plan(PlannedStmt *plan, const PrismPlanningCandidate *candidate, const char *sql,
+                 const PrismCost *cost, double native_comparison_cost)
+{
+    Plan *native = plan->planTree;
+    List *output = NIL;
+    List *scan_tlist = NIL;
+    CustomScan *scan;
+    int max_node_id;
+    ListCell *lc;
+
+    if (!route_output(candidate->remote_query->targetList, native->targetlist, &output, &scan_tlist))
+        return false;
+
+    scan = makeNode(CustomScan);
+    scan->methods = &route_methods;
+    scan->custom_private = route_private(candidate, sql);
+    if (cost)
+    {
+        List *estimate = cost_details(cost, native->total_cost, "Whole query");
+
+        if (cost->native_index_heap_rows > 0)
+        {
+            estimate = lappend(estimate, makeFloat(psprintf("%.17g", native_comparison_cost)));
+            estimate = lappend(estimate, makeFloat(psprintf("%.17g", cost->native_index_heap_rows)));
+        }
+        scan->custom_private = lappend(scan->custom_private, estimate);
+    }
+    scan->custom_scan_tlist = scan_tlist;
+    scan->scan.plan.lefttree = native;
+    scan->scan.plan.targetlist = output;
+    max_node_id = largest_node_id(native);
+    foreach(lc, plan->subplans)
+    {
+        int subplan_id = largest_node_id(lfirst(lc));
+
+        max_node_id = Max(max_node_id, subplan_id);
+    }
+    scan->scan.plan.plan_node_id = max_node_id + 1;
+    scan->scan.plan.plan_rows = native->plan_rows;
+    scan->scan.plan.plan_width = native->plan_width;
+    scan->scan.plan.startup_cost = cost ? route_cost_units(cost->startup_ms) : native->startup_cost;
+    scan->scan.plan.total_cost = cost ? route_cost_units(cost->total_ms) : native->total_cost;
+    plan->planTree = &scan->scan.plan;
+    return true;
+}
+
+static void
+consider_whole_query(PlannedStmt *plan, PrismPlanningCandidate *candidate, int cursor_options,
+                     MemoryContext scratch)
+{
+    Query *query = candidate->remote_query;
+    const PrismQuery *route = candidate->route;
+    Plan *native = plan->planTree;
+    PrismCost cost;
+    bool use_mirror;
+    double setup_ms = route_setup_ms();
+    double comparison_cost = native->total_cost;
+    const char *sql = NULL;
+    MemoryContext previous;
+
+    if (candidate->path_costed || query->setOperations || query->hasWindowFuncs ||
+        (!native->disabled_nodes && native->total_cost <= route_cost_units(setup_ms) &&
+         (!plan->subplans || prism_cost_pg_index_heap_tuple_us == 0)))
+        return;
+
+    previous = MemoryContextSwitchTo(scratch);
+    use_mirror = prism_estimate_statement_cost(query, plan, setup_ms, &cost);
+    if (use_mirror)
+    {
+        double heap_floor_ms = cost.native_index_heap_rows * prism_cost_pg_index_heap_tuple_us / 1000.0;
+
+        /*
+         * The planner already charges for InitPlans and repeated probes.
+         * Use a measured lower bound for comparison, without double charging
+         * that work or changing the native plan's own costs.
+         */
+        comparison_cost = Max(comparison_cost, heap_floor_ms * prism_cost_pg_units_per_ms);
+        use_mirror = native->disabled_nodes || (route_cost_units(cost.total_ms) < comparison_cost &&
+            (!(cursor_options & CURSOR_OPT_FAST_PLAN) ||
+             route_cost_units(cost.startup_ms) < native->startup_cost));
+    }
+    if (use_mirror && !route->has_parameters)
+    {
+        sql = candidate->api->deparse(query, route->mirror_oids, candidate->numeric_targets);
+        use_mirror = sql != NULL;
+    }
+    MemoryContextSwitchTo(previous);
+    if (use_mirror)
+        wrap_mirror_plan(plan, candidate, sql, &cost, comparison_cost);
+}
+
 static PlannedStmt *
 plan_route(Query *parse, const char *query_string, int cursor_options,
-           ParamListInfo params, ExplainState *explain)
+           ParamListInfo params
+#if PG_VERSION_NUM >= 190000
+           , ExplainState *explain
+#endif
+           )
 {
+#if PG_VERSION_NUM < 190000
+    ExplainState *explain = NULL;
+#endif
     const PgDuckdbPrismExecutor *api = *executor_rendezvous;
     PrismQuery route = {0};
     MemoryContext candidate;
     MemoryContext previous;
     PlannedStmt *plan;
-    CustomScan *scan;
+    PrismPlanningCandidate local;
     Query *remote_query;
     char *sql = NULL;
     const char *reason = NULL;
-    List *output = NIL;
-    List *scan_tlist = NIL;
     List *numeric_targets = NIL;
-    ListCell *lc;
-    int max_node_id;
+    bool use_cost = prism_cost_based_routing && !prism_require_mirror;
 
     if (!api || !session_allows_route() || (cursor_options & CURSOR_OPT_SCROLL) ||
         GetDatabaseEncoding() != PG_UTF8 || parse->commandType != CMD_SELECT)
@@ -894,7 +1264,7 @@ plan_route(Query *parse, const char *query_string, int cursor_options,
     remote_query = copyObject(parse);
     /* PG finishes projected averages/division with the original result scale. */
     foreach_node(TargetEntry, entry, remote_query->targetList)
-        if (!entry->resjunk && !entry->ressortgroupref && numeric_output((Node *) entry->expr))
+        if (finish_numeric_output(remote_query, entry))
         {
             route.numeric_outputs = lappend(route.numeric_outputs, entry->expr);
             numeric_targets = lappend_int(numeric_targets, entry->resno);
@@ -905,7 +1275,10 @@ plan_route(Query *parse, const char *query_string, int cursor_options,
         reason = "a source has no available mirror registration";
     else if (!api->allowed())
         reason = "this role cannot execute through pg_duckdb";
-    else if (!route.has_parameters && (sql = api->deparse(remote_query, route.mirror_oids, numeric_targets)) == NULL)
+    else if (!api->statement_allowed(remote_query))
+        reason = "pg_duckdb cannot execute this statement";
+    else if (!use_cost && !route.has_parameters &&
+             (sql = api->deparse(remote_query, route.mirror_oids, numeric_targets)) == NULL)
         reason = "the statement could not be translated for DuckDB";
     if (reason)
     {
@@ -916,36 +1289,35 @@ plan_route(Query *parse, const char *query_string, int cursor_options,
     }
     MemoryContextSwitchTo(previous);
 
+    local = (PrismPlanningCandidate) {
+        .parse = parse,
+        .remote_query = remote_query,
+        .route = &route,
+        .numeric_targets = numeric_targets,
+        .api = api,
+    };
     /* Keep the PostgreSQL permission list, dependencies and full fallback. */
-    plan = standard_planner(parse, query_string, cursor_options, params, explain);
-    if (!route_output(remote_query->targetList, plan->planTree->targetlist, &output, &scan_tlist))
+    if (use_cost)
     {
-        MemoryContextDelete(candidate);
-        check_required_mirror(parse, "the query output cannot be returned by the mirror");
+        PrismPlanningCandidate *saved = planning_candidate;
+
+        planning_candidate = &local;
+        PG_TRY();
+        {
+            plan = prism_standard_plan(parse, query_string, cursor_options, params, explain);
+            consider_whole_query(plan, &local, cursor_options, candidate);
+        }
+        PG_FINALLY();
+        {
+            planning_candidate = saved;
+            MemoryContextDelete(candidate);
+        }
+        PG_END_TRY();
         return plan;
     }
-
-    scan = makeNode(CustomScan);
-    scan->methods = &route_methods;
-    scan->custom_private = copyObject(list_make4(
-        route.has_parameters ? (Node *) remote_query : (Node *) makeString(sql + strspn(sql, " \t\r\n\f")),
-        route.sources, route.mirror_oids, numeric_targets));
-    scan->custom_scan_tlist = scan_tlist;
-    scan->scan.plan.lefttree = plan->planTree;
-    scan->scan.plan.targetlist = output;
-    max_node_id = largest_node_id(plan->planTree);
-    foreach(lc, plan->subplans)
-    {
-        int subplan_id = largest_node_id(lfirst(lc));
-
-        max_node_id = Max(max_node_id, subplan_id);
-    }
-    scan->scan.plan.plan_node_id = max_node_id + 1;
-    scan->scan.plan.plan_rows = plan->planTree->plan_rows;
-    scan->scan.plan.plan_width = plan->planTree->plan_width;
-    scan->scan.plan.startup_cost = plan->planTree->startup_cost;
-    scan->scan.plan.total_cost = plan->planTree->total_cost;
-    plan->planTree = &scan->scan.plan;
+    plan = prism_standard_plan(parse, query_string, cursor_options, params, explain);
+    if (!wrap_mirror_plan(plan, &local, sql, NULL, 0))
+        check_required_mirror(parse, "the query output cannot be returned by the mirror");
     MemoryContextDelete(candidate);
     return plan;
 }
@@ -1187,10 +1559,25 @@ begin_route(CustomScanState *node, EState *estate, int eflags)
     state->profile_remote = profile_route && estate->es_plannedstmt->planTree == &scan->scan.plan &&
         !lfourth(scan->custom_private);
     state->api = *executor_rendezvous;
-    state->heap = ExecInitNode(outerPlan(&scan->scan.plan), estate, eflags);
-    outerPlanState(&node->ss.ps) = state->heap;
+    if (scan->custom_plans)
+    {
+        state->heap = ExecInitNode(linitial(scan->custom_plans), estate, eflags);
+        node->custom_ps = list_make1(state->heap);
+    }
+    else
+    {
+        state->heap = ExecInitNode(outerPlan(&scan->scan.plan), estate, eflags);
+        outerPlanState(&node->ss.ps) = state->heap;
+    }
     if (list_length(state->heap->plan->targetlist) != list_length(scan->scan.plan.targetlist))
         state->heap_filter = ExecInitJunkFilter(state->heap->plan->targetlist, NULL);
+    foreach_node(TargetEntry, entry, scan->scan.plan.targetlist)
+        if (entry->resjunk)
+        {
+            state->mirror_input = ExecInitExtraTupleSlot(estate,
+                ExecCleanTypeFromTL(scan->scan.plan.targetlist), &TTSOpsVirtual);
+            break;
+        }
     state->cleanup.func = close_remote;
     state->cleanup.arg = state;
     MemoryContextRegisterResetCallback(estate->es_query_cxt, &state->cleanup);
@@ -1201,6 +1588,16 @@ begin_route(CustomScanState *node, EState *estate, int eflags)
     else
         state->fallback_reason = prism_read_credentials(lsecond(scan->custom_private), prism_max_lag_bytes,
                                                         prism_min_lsn, &credentials);
+    if (!state->fallback_reason)
+    {
+        /*
+         * The deparser temporarily sets DateStyle. Bind before ExecutorRun
+         * enters parallel mode for a plan with a parallel Heap fallback.
+         */
+        state->sql = route_sql(state, node);
+        if (!state->sql)
+            state->fallback_reason = "the bound query could not be translated for DuckDB";
+    }
     state->mirror = state->fallback_reason == NULL;
 }
 
@@ -1212,6 +1609,60 @@ exec_heap(PrismRouteScan *state)
     if (state->heap_filter && !TupIsNull(slot))
         return ExecFilterJunk(state->heap_filter, slot);
     return slot;
+}
+
+static void
+mark_cost_backend_warm(void)
+{
+    if (!prism_cost_backend_warm)
+    {
+        prism_cost_backend_warm = true;
+        if (prism_cost_based_routing)
+            ResetPlanCache();
+    }
+}
+
+static void *
+start_remote(PrismRouteScan *state, const char *request)
+{
+    if (state->mirror_input)
+    {
+        CustomScanState input = {0};
+
+        NodeSetTag(&input, T_CustomScanState);
+        input.ss.ps.ps_ExprContext = state->css.ss.ps.ps_ExprContext;
+        input.ss.ss_ScanTupleSlot = state->mirror_input;
+        return state->api->start(&input, request);
+    }
+    return state->api->start(&state->css, request);
+}
+
+static TupleTableSlot *
+mirror_output(PrismRouteScan *state, TupleTableSlot *input)
+{
+    TupleTableSlot *slot = state->css.ss.ss_ScanTupleSlot;
+    int source = 0;
+    int target = 0;
+
+    if (!state->mirror_input)
+        return input;
+
+    /*
+     * Only the final path can use this scan. DuckDB has already applied
+     * ORDER BY and LIMIT, so the executor only needs placeholders for
+     * hidden sort keys. PostgreSQL drops them from the visible result.
+     */
+    ExecClearTuple(slot);
+    slot_getallattrs(input);
+    foreach_node(TargetEntry, entry, state->css.ss.ps.plan->targetlist)
+    {
+        slot->tts_values[target] = entry->resjunk ? (Datum) 0 : input->tts_values[source];
+        slot->tts_isnull[target] = entry->resjunk || input->tts_isnull[source];
+        if (!entry->resjunk)
+            source++;
+        target++;
+    }
+    return ExecStoreVirtualTuple(slot);
 }
 
 static TupleTableSlot *
@@ -1234,21 +1685,33 @@ exec_route(CustomScanState *node)
             MemoryContext scratch = AllocSetContextCreate(CurrentMemoryContext, "pg_prism remote SQL",
                                                           ALLOCSET_SMALL_SIZES);
             MemoryContext previous = MemoryContextSwitchTo(scratch);
-            const char *sql = route_sql(state, node);
+            const char *sql = state->sql;
 
             if (sql && state->profile_remote)
             {
-                profile_duckdb_query(state, node, sql, &credentials);
-                MemoryContextSwitchTo(previous);
-                MemoryContextDelete(scratch);
-                return NULL;
+                /* Bind and check result types without running the query. The
+                 * profiling request itself must only be sent once. */
+                char *probe = psprintf("SELECT * FROM (%s) AS prism_profile_probe LIMIT 0", sql);
+                void *bound = start_remote(state, quack_sql(probe, &credentials));
+
+                if (bound)
+                {
+                    state->api->finish(bound);
+                    profile_duckdb_query(state, node, sql, &credentials);
+                    mark_cost_backend_warm();
+                    MemoryContextSwitchTo(previous);
+                    MemoryContextDelete(scratch);
+                    return NULL;
+                }
             }
-            if (sql)
+            else if (sql)
             {
                 char *request = quack_sql(sql, &credentials);
 
                 MemoryContextSwitchTo(previous);
-                state->remote = state->api->start(node, request);
+                state->remote = start_remote(state, request);
+                if (state->remote)
+                    mark_cost_backend_warm();
             }
             else
                 MemoryContextSwitchTo(previous);
@@ -1289,7 +1752,7 @@ exec_route(CustomScanState *node)
         return NULL;
     }
     state->returned_row = true;
-    return slot;
+    return mirror_output(state, slot);
 }
 
 static void
@@ -1322,6 +1785,20 @@ explain_route(CustomScanState *node, List *ancestors, ExplainState *es)
     Node *statement = linitial(scan->custom_private);
 
     ExplainPropertyText("Execution", state->mirror ? "Shared DuckDB via pg_duckdb and Quack" : "PostgreSQL Heap", es);
+    if (es->costs && list_length(scan->custom_private) > 4)
+    {
+        List *estimate = list_nth(scan->custom_private, 4);
+
+        ExplainPropertyText("Cost estimate", strVal(lfourth(estimate)), es);
+        ExplainPropertyFloat("Estimated projected bytes", "bytes", floatVal(linitial(estimate)), 0, es);
+        ExplainPropertyFloat("Estimated mirror time", "ms", floatVal(lsecond(estimate)), 3, es);
+        ExplainPropertyFloat("Native total cost", NULL, floatVal(lthird(estimate)), 2, es);
+        if (list_length(estimate) > 4)
+        {
+            ExplainPropertyFloat("Native comparison cost", NULL, floatVal(list_nth(estimate, 4)), 2, es);
+            ExplainPropertyFloat("Estimated repeated heap tuples", NULL, floatVal(list_nth(estimate, 5)), 0, es);
+        }
+    }
     if (state->fallback_reason)
         ExplainPropertyText("Mirror fallback", state->fallback_reason, es);
     if (state->mirror && es->verbose && IsA(statement, String))
@@ -1342,7 +1819,7 @@ explain_route(CustomScanState *node, List *ancestors, ExplainState *es)
             MemoryContext scratch = AllocSetContextCreate(CurrentMemoryContext, "pg_prism EXPLAIN SQL",
                                                           ALLOCSET_SMALL_SIZES);
             MemoryContext previous = MemoryContextSwitchTo(scratch);
-            const char *sql = route_sql(state, node);
+            const char *sql = state->sql;
 
             if (sql)
                 state->duckdb_plan = fetch_duckdb_plan(state, node, sql, &credentials, false);
@@ -1439,16 +1916,39 @@ assign_required(bool required, void *extra)
         ResetPlanCache();
 }
 
+static void
+assign_cost_routing(bool enabled, void *extra)
+{
+    if (enabled != prism_cost_based_routing && IsUnderPostmaster && IsTransactionState())
+        ResetPlanCache();
+}
+
+static void
+assign_cost_parameter(double value, void *extra)
+{
+    if (prism_cost_based_routing && IsUnderPostmaster && IsTransactionState())
+        ResetPlanCache();
+}
+
 static bool
 check_min_lsn(char **setting, void **extra, GucSource source)
 {
-    ErrorSaveContext error = {.type = T_ErrorSaveContext};
+    bool invalid = false;
     XLogRecPtr lsn = InvalidXLogRecPtr;
     XLogRecPtr *parsed;
 
     if (*setting && **setting)
+    {
+#if PG_VERSION_NUM >= 190000
+        ErrorSaveContext error = {.type = T_ErrorSaveContext};
+
         lsn = pg_lsn_in_safe(*setting, (Node *) &error);
-    if (error.error_occurred)
+        invalid = error.error_occurred;
+#else
+        lsn = pg_lsn_in_internal(*setting, &invalid);
+#endif
+    }
+    if (invalid)
     {
         GUC_check_errdetail("Expected a PostgreSQL WAL position or an empty string.");
         return false;
@@ -1474,12 +1974,28 @@ prism_route_init(void)
                             NULL, &prism_max_lag_bytes, -1, -1, PG_INT32_MAX, PGC_USERSET, GUC_UNIT_BYTE, NULL, NULL, NULL);
     DefineCustomBoolVariable("prism.require_mirror", "Require a mirror for queries reading PostgreSQL user relations.",
                              NULL, &prism_require_mirror, false, PGC_USERSET, 0, NULL, assign_required, NULL);
+    DefineCustomBoolVariable("prism.cost_based_routing", "Experimentally choose between PostgreSQL and mirrors using estimated costs.",
+                             NULL, &prism_cost_based_routing, false, PGC_USERSET, 0, NULL, assign_cost_routing, NULL);
+    DefineCustomRealVariable("prism.cost_pg_units_per_ms", "PostgreSQL cost units per millisecond for the mirror estimate.",
+                             NULL, &prism_cost_pg_units_per_ms, 1000, 0.001, 1e9,
+                             PGC_USERSET, 0, NULL, assign_cost_parameter, NULL);
+    DefineCustomRealVariable("prism.cost_pg_index_heap_tuple_us", "Time per estimated index-to-heap tuple for routing queries with scalar InitPlans.",
+                             NULL, &prism_cost_pg_index_heap_tuple_us, 0.35, 0, 1000,
+                             PGC_USERSET, 0, NULL, assign_cost_parameter, NULL);
+    DefineCustomRealVariable("prism.cost_warm_startup_ms", "Estimated mirror startup time after the first use in this backend.",
+                             NULL, &prism_cost_warm_startup_ms, 4, 0, 60000,
+                             PGC_USERSET, GUC_UNIT_MS, NULL, assign_cost_parameter, NULL);
+    DefineCustomRealVariable("prism.cost_cold_startup_ms", "Estimated first mirror startup time in a PostgreSQL backend.",
+                             NULL, &prism_cost_cold_startup_ms, 70, 0, 60000,
+                             PGC_USERSET, GUC_UNIT_MS, NULL, assign_cost_parameter, NULL);
     DefineCustomStringVariable("prism.min_lsn", "Minimum WAL position for mirror execution.",
                                NULL, &prism_min_lsn_setting, "", PGC_USERSET, 0, check_min_lsn, assign_min_lsn, NULL);
-    executor_rendezvous = find_rendezvous_variable("pg_duckdb.prism_executor_v5");
+    executor_rendezvous = find_rendezvous_variable("pg_duckdb.prism_executor_v6");
     RegisterCustomScanMethods(&route_methods);
     previous_planner = planner_hook;
     planner_hook = plan_route;
+    previous_upper_paths = create_upper_paths_hook;
+    create_upper_paths_hook = add_costed_path;
     previous_start = ExecutorStart_hook;
     ExecutorStart_hook = start_with_route;
     previous_run = ExecutorRun_hook;

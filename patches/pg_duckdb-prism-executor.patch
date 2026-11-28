@@ -127,7 +127,7 @@ index b4c854d..0e1e628 100644
  }
  
 diff --git a/src/pgduckdb_node.cpp b/src/pgduckdb_node.cpp
-index 7c374ff..7ef974a 100644
+index 7c374ff..a954aed 100644
 --- a/src/pgduckdb_node.cpp
 +++ b/src/pgduckdb_node.cpp
 @@ -10,17 +10,23 @@
@@ -220,7 +220,7 @@ index 7c374ff..7ef974a 100644
  			} else {
  				slot->tts_isnull[col] = false;
  				if (!pgduckdb::ConvertDuckToPostgresValue(slot, value, col)) {
-@@ -520,8 +553,98 @@ Duckdb_ExplainCustomScan(CustomScanState *node, List * /*ancestors*/, ExplainSta
+@@ -520,8 +553,102 @@ Duckdb_ExplainCustomScan(CustomScanState *node, List * /*ancestors*/, ExplainSta
  	InvokeCPPFunc(Duckdb_ExplainCustomScan_Cpp, node, es);
  }
  
@@ -231,6 +231,7 @@ index 7c374ff..7ef974a 100644
 + */
 +struct PgDuckdbPrismExecutor {
 +	bool (*allowed)();
++	bool (*statement_allowed)(Query *);
 +	char *(*deparse)(Query *, List *, List *);
 +	void *(*start)(CustomScanState *, const char *);
 +	bool (*fetch)(void *, TupleTableSlot **);
@@ -265,11 +266,13 @@ index 7c374ff..7ef974a 100644
 +			Oid expected = TupleDescAttr(desc, i)->atttypid;
 +			Oid received = pgduckdb::GetPostgresDuckDBType(types[i], false);
 +			bool varchar_result = expected == VARCHAROID && received == TEXTOID;
-+			// DuckDB widens integer SUM to HUGEINT. The normal converter
-+			// checks the range when returning PostgreSQL bigint.
-+			bool widened_sum = expected == INT8OID && types[i].id() == duckdb::LogicalTypeId::HUGEINT;
++			auto integer_type = [](Oid type) { return type == INT2OID || type == INT4OID || type == INT8OID; };
++			// SQL functions such as LENGTH and SUM can return wider integers.
++			// The pg_duckdb converter checks the range for the PG tuple type.
++			bool integer_result = integer_type(expected) &&
++			                      (integer_type(received) || types[i].id() == duckdb::LogicalTypeId::HUGEINT);
 +			bool numeric_pair = expected == NUMERICOID && PrismNumericPair(types[i]);
-+			if (expected != received && !varchar_result && !widened_sum && !numeric_pair) {
++			if (expected != received && !varchar_result && !integer_result && !numeric_pair) {
 +				return nullptr;
 +			}
 +		}
@@ -310,12 +313,13 @@ index 7c374ff..7ef974a 100644
 +}
 +
 +static PgDuckdbPrismExecutor prism_executor = {
-+	PrismExecutionAllowed, pgduckdb_prism_get_querydef, PrismStart, PrismFetch, PrismFinish
++	PrismExecutionAllowed, [](Query *query) { return pgduckdb::IsAllowedStatement(query); },
++	pgduckdb_prism_get_querydef, PrismStart, PrismFetch, PrismFinish
 +};
 +
  void
  DuckdbInitNode() {
-+	*find_rendezvous_variable("pg_duckdb.prism_executor_v5") = &prism_executor;
++	*find_rendezvous_variable("pg_duckdb.prism_executor_v6") = &prism_executor;
  	/* setup scan methods */
  	memset(&duckdb_scan_scan_methods, 0, sizeof(duckdb_scan_scan_methods));
  	duckdb_scan_scan_methods.CustomName = "DuckDBScan";
@@ -431,10 +435,35 @@ index 267283d..bcc5bc7 100644
   * pgduckdb_get_tabledef returns the definition of a given table. This
   * definition includes table's schema, default column values, not null and check
 diff --git a/src/vendor/pg_ruleutils_19.c b/src/vendor/pg_ruleutils_19.c
-index caa4d0d..131fa12 100644
+index caa4d0d..5691ea7 100644
 --- a/src/vendor/pg_ruleutils_19.c
 +++ b/src/vendor/pg_ruleutils_19.c
-@@ -5664,6 +5664,9 @@ get_query_def(Query *query, StringInfo buf, List *parentnamespace,
+@@ -54,6 +54,7 @@
+ #include "parser/parse_func.h"
+ #include "parser/parse_oper.h"
+ #include "parser/parse_relation.h"
++#include "parser/scansup.h"
+ #include "parser/parser.h"
+ #include "parser/parsetree.h"
+ #include "rewrite/rewriteHandler.h"
+@@ -61,6 +62,7 @@
+ #include "rewrite/rewriteSupport.h"
+ #include "utils/array.h"
+ #include "utils/builtins.h"
++#include "utils/datetime.h"
+ #include "utils/fmgroids.h"
+ #include "utils/guc.h"
+ #include "utils/hsearch.h"
+@@ -483,6 +485,8 @@ static void get_func_expr(FuncExpr *expr, deparse_context *context,
+ 						  bool showimplicit);
+ static void get_agg_expr(Aggref *aggref, deparse_context *context,
+ 						 Aggref *original_aggref);
++static bool prism_exact_average(Aggref *aggref, deparse_context *context,
++								 Aggref *original_aggref);
+ static void get_agg_expr_helper(Aggref *aggref, deparse_context *context,
+ 								Aggref *original_aggref, const char *funcname,
+ 								const char *options, bool is_json_objectagg);
+@@ -5664,6 +5668,9 @@ get_query_def(Query *query, StringInfo buf, List *parentnamespace,
  			flatten_group_exprs(NULL, query, query->havingQual);
  	}
  
@@ -444,7 +473,23 @@ index caa4d0d..131fa12 100644
  	/*
  	 * Before we begin to examine the query, acquire locks on referenced
  	 * relations, and fix up deleted columns in JOIN RTEs.  This ensures
-@@ -10885,6 +10888,16 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
+@@ -6763,8 +6770,13 @@ get_rule_orderby(List *orderList, List *targetList,
+ 		TypeCacheEntry *typentry;
+ 
+ 		appendStringInfoString(buf, sep);
+-		sortexpr = get_rule_sortgroupclause(srt->tleSortGroupRef, targetList,
+-											force_colno, context);
++		sortexpr = get_sortgroupclause_expr(srt, targetList);
++		/* The sort key is the exact numeric result, including when a
++		 * projected AVG is a pair of operands until PG finalizes it. */
++		if (!pgduckdb_prism_deparsing() || force_colno || !IsA(sortexpr, Aggref) ||
++			!prism_exact_average((Aggref *) sortexpr, context, (Aggref *) sortexpr))
++			sortexpr = get_rule_sortgroupclause(srt->tleSortGroupRef, targetList,
++												force_colno, context);
+ 		sortcoltype = exprType(sortexpr);
+ 		/* See whether operator is default < or > for datatype */
+ 		typentry = lookup_type_cache(sortcoltype,
+@@ -10885,6 +10897,16 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
  	Oid			opno = expr->opno;
  	List	   *args = expr->args;
  
@@ -461,7 +506,7 @@ index caa4d0d..131fa12 100644
  	if (!PRETTY_PAREN(context))
  		appendStringInfoChar(buf, '(');
  	if (list_length(args) == 2)
-@@ -10931,6 +10944,33 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
+@@ -10931,6 +10953,57 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
  	bool		use_variadic;
  	ListCell   *l;
  
@@ -476,18 +521,42 @@ index caa4d0d..131fa12 100644
 +							  (width << 16) + VARHDRSZ, (Node *) expr);
 +			return;
 +		}
-+		if (funcoid == F_EXTRACT_TEXT_DATE)
++		if (funcoid == F_EXTRACT_TEXT_DATE || funcoid == F_EXTRACT_TEXT_TIMESTAMP)
 +		{
++			Const *field = linitial_node(Const, expr->args);
 +			Node *date = lsecond(expr->args);
++			char *part = TextDatumGetCString(field->constvalue);
++			int unit;
 +
-+			/* Prism admits YEAR here. PostgreSQL has no year zero. */
++			DecodeUnits(0, downcase_identifier(part, strlen(part), false, false), &unit);
++			/* DuckDB returns BIGINT for integral units where PG returns
++			 * numeric. PostgreSQL's calendar has no year zero. */
 +			appendStringInfoString(buf, "CAST(CASE WHEN NOT isfinite(");
 +			get_rule_expr(date, context, true);
-+			appendStringInfoString(buf, ") THEN error('non-finite PostgreSQL date') ELSE date_part('year', ");
++			appendStringInfoString(buf, ") THEN error('non-finite PostgreSQL date') ELSE date_part(");
++			get_const_expr(field, context, -1);
++			appendStringInfoString(buf, ", ");
 +			get_rule_expr(date, context, true);
-+			appendStringInfoString(buf, ") - CASE WHEN ");
-+			get_rule_expr(date, context, true);
-+			appendStringInfoString(buf, " < DATE '0001-01-01' THEN 1 ELSE 0 END END AS DECIMAL(10,0))");
++			appendStringInfoChar(buf, ')');
++			if (unit == DTK_YEAR)
++			{
++				appendStringInfoString(buf, " - CASE WHEN ");
++				get_rule_expr(date, context, true);
++				appendStringInfoString(buf, " < DATE '0001-01-01' THEN 1 ELSE 0 END");
++			}
++			appendStringInfoString(buf, " END AS DECIMAL(19,0))");
++			return;
++		}
++		if (funcoid == F_REGEXP_REPLACE_TEXT_TEXT_TEXT)
++		{
++			appendStringInfoString(buf, "regexp_replace(");
++			foreach(l, expr->args)
++			{
++				get_rule_expr(lfirst(l), context, true);
++				appendStringInfoString(buf, ", ");
++			}
++			/* PostgreSQL's default mode lets a dot match newlines. */
++			appendStringInfoString(buf, "'s')");
 +			return;
 +		}
 +	}
@@ -495,7 +564,35 @@ index caa4d0d..131fa12 100644
  	/*
  	 * If the function call came from an implicit coercion, then just show the
  	 * first argument --- unless caller wants to see implicit coercions.
-@@ -11019,6 +11059,37 @@ static void
+@@ -11015,10 +11088,56 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
+ /*
+  * get_agg_expr			- Parse back an Aggref node
+  */
++static bool
++prism_exact_average(Aggref *aggref, deparse_context *context, Aggref *original_aggref)
++{
++	Oid function = aggref->aggfnoid;
++	bool integer = function == F_AVG_INT2 || function == F_AVG_INT4 || function == F_AVG_INT8;
++	bool narrow_sum = function == F_AVG_INT2 || function == F_AVG_INT4;
++	StringInfo buf = context->buf;
++
++	if (!integer && function != F_AVG_NUMERIC)
++		return false;
++	appendStringInfoString(buf, "system.main.prism_pg_numeric_avg(");
++	if (integer)
++		appendStringInfoString(buf, narrow_sum ? "CAST(CAST(" : "CAST(");
++	get_agg_expr_helper(aggref, context, original_aggref, "sum", NULL, false);
++	if (narrow_sum)
++		appendStringInfoString(buf, " AS BIGINT)");
++	if (integer)
++		appendStringInfoString(buf, " AS DECIMAL(38,0))");
++	appendStringInfoString(buf, ", ");
++	get_agg_expr_helper(aggref, context, original_aggref, "count", NULL, false);
++	appendStringInfoChar(buf, ')');
++	return true;
++}
++
+ static void
  get_agg_expr(Aggref *aggref, deparse_context *context,
  			 Aggref *original_aggref)
  {
@@ -519,21 +616,233 @@ index caa4d0d..131fa12 100644
 +		appendStringInfoChar(buf, ')');
 +		return;
 +	}
-+	if (pgduckdb_prism_deparsing() && function == F_AVG_NUMERIC)
++	if (pgduckdb_prism_deparsing() && prism_exact_average(aggref, context, original_aggref))
++		return;
+ 	get_agg_expr_helper(aggref, context, original_aggref, NULL, NULL,
+ 						false);
+ }
+@@ -11652,6 +11771,33 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
+ 
+ 	extval = OidOutputFunctionCall(typoutput, constval->constvalue);
+ 
++	if (pgduckdb_prism_deparsing() && showtype >= 0)
++	{
++		if (constval->consttype == NUMERICOID)
++		{
++			const char *digits = extval + (*extval == '-');
++			const char *point = strchr(digits, '.');
++			int scale = point ? strlen(point + 1) : 0;
++			int width = strlen(digits) - (point ? 1 + (*digits == '0') : 0);
++
++			/* Prism has verified the literal fits DuckDB's exact decimal range. */
++			appendStringInfo(buf, "'%s'::DECIMAL(%d,%d)", extval, Max(width, 1), scale);
++			pfree(extval);
++			return;
++		}
++		if (constval->consttype == DATEOID)
++		{
++			int length = strlen(extval);
++
++			if (length > 3 && strcmp(extval + length - 3, " BC") == 0)
++			{
++				appendStringInfo(buf, "'%.*s (BC)'::DATE", length - 3, extval);
++				pfree(extval);
++				return;
++			}
++		}
++	}
++
+ 	switch (constval->consttype)
+ 	{
+ 		case INT4OID:
+diff --git a/src/vendor/pg_ruleutils_18.c b/src/vendor/pg_ruleutils_18.c
+index abb9bf2..83aaea7 100644
+--- a/src/vendor/pg_ruleutils_18.c
++++ b/src/vendor/pg_ruleutils_18.c
+@@ -54,6 +54,7 @@
+ #include "parser/parse_func.h"
+ #include "parser/parse_oper.h"
+ #include "parser/parse_relation.h"
++#include "parser/scansup.h"
+ #include "parser/parser.h"
+ #include "parser/parsetree.h"
+ #include "rewrite/rewriteHandler.h"
+@@ -61,6 +62,7 @@
+ #include "rewrite/rewriteSupport.h"
+ #include "utils/array.h"
+ #include "utils/builtins.h"
++#include "utils/datetime.h"
+ #include "utils/fmgroids.h"
+ #include "utils/guc.h"
+ #include "utils/hsearch.h"
+@@ -482,6 +484,8 @@ static void get_func_expr(FuncExpr *expr, deparse_context *context,
+ 						  bool showimplicit);
+ static void get_agg_expr(Aggref *aggref, deparse_context *context,
+ 						 Aggref *original_aggref);
++static bool prism_exact_average(Aggref *aggref, deparse_context *context,
++								 Aggref *original_aggref);
+ static void get_agg_expr_helper(Aggref *aggref, deparse_context *context,
+ 								Aggref *original_aggref, const char *funcname,
+ 								const char *options, bool is_json_objectagg);
+@@ -5653,6 +5657,9 @@ get_query_def(Query *query, StringInfo buf, List *parentnamespace,
+ 			flatten_group_exprs(NULL, query, query->havingQual);
+ 	}
+ 
++	/* Flattening a PG 19 GROUP RTE can copy the target expressions. */
++	pgduckdb_prism_bind_numeric_outputs(query);
++
+ 	/*
+ 	 * Before we begin to examine the query, acquire locks on referenced
+ 	 * relations, and fix up deleted columns in JOIN RTEs.  This ensures
+@@ -6741,8 +6748,13 @@ get_rule_orderby(List *orderList, List *targetList,
+ 		TypeCacheEntry *typentry;
+ 
+ 		appendStringInfoString(buf, sep);
+-		sortexpr = get_rule_sortgroupclause(srt->tleSortGroupRef, targetList,
+-											force_colno, context);
++		sortexpr = get_sortgroupclause_expr(srt, targetList);
++		/* The sort key is the exact numeric result, including when a
++		 * projected AVG is a pair of operands until PG finalizes it. */
++		if (!pgduckdb_prism_deparsing() || force_colno || !IsA(sortexpr, Aggref) ||
++			!prism_exact_average((Aggref *) sortexpr, context, (Aggref *) sortexpr))
++			sortexpr = get_rule_sortgroupclause(srt->tleSortGroupRef, targetList,
++												force_colno, context);
+ 		sortcoltype = exprType(sortexpr);
+ 		/* See whether operator is default < or > for datatype */
+ 		typentry = lookup_type_cache(sortcoltype,
+@@ -10791,6 +10803,16 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
+ 	Oid			opno = expr->opno;
+ 	List	   *args = expr->args;
+ 
++	if (pgduckdb_prism_finishes_numeric((Node *) expr) && get_opcode(opno) == F_NUMERIC_DIV)
++	{
++		appendStringInfoString(buf, "struct_pack(prism_dividend := ");
++		get_rule_expr(linitial(args), context, true);
++		appendStringInfoString(buf, ", prism_divisor := ");
++		get_rule_expr(lsecond(args), context, true);
++		appendStringInfoChar(buf, ')');
++		return;
++	}
++
+ 	if (!PRETTY_PAREN(context))
+ 		appendStringInfoChar(buf, '(');
+ 	if (list_length(args) == 2)
+@@ -10837,6 +10859,57 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
+ 	bool		use_variadic;
+ 	ListCell   *l;
+ 
++	if (pgduckdb_prism_deparsing())
++	{
++		if (funcoid == F_NUMERIC_INT2 || funcoid == F_NUMERIC_INT4 || funcoid == F_NUMERIC_INT8)
++		{
++			int width = funcoid == F_NUMERIC_INT2 ? 5 : funcoid == F_NUMERIC_INT4 ? 10 : 19;
++
++			/* DuckDB's unqualified NUMERIC defaults to DECIMAL(18,3). */
++			get_coercion_expr(linitial(expr->args), context, NUMERICOID,
++							  (width << 16) + VARHDRSZ, (Node *) expr);
++			return;
++		}
++		if (funcoid == F_EXTRACT_TEXT_DATE || funcoid == F_EXTRACT_TEXT_TIMESTAMP)
++		{
++			Const *field = linitial_node(Const, expr->args);
++			Node *date = lsecond(expr->args);
++			char *part = TextDatumGetCString(field->constvalue);
++			int unit;
++
++			DecodeUnits(0, downcase_identifier(part, strlen(part), false, false), &unit);
++			/* DuckDB returns BIGINT for integral units where PG returns
++			 * numeric. PostgreSQL's calendar has no year zero. */
++			appendStringInfoString(buf, "CAST(CASE WHEN NOT isfinite(");
++			get_rule_expr(date, context, true);
++			appendStringInfoString(buf, ") THEN error('non-finite PostgreSQL date') ELSE date_part(");
++			get_const_expr(field, context, -1);
++			appendStringInfoString(buf, ", ");
++			get_rule_expr(date, context, true);
++			appendStringInfoChar(buf, ')');
++			if (unit == DTK_YEAR)
++			{
++				appendStringInfoString(buf, " - CASE WHEN ");
++				get_rule_expr(date, context, true);
++				appendStringInfoString(buf, " < DATE '0001-01-01' THEN 1 ELSE 0 END");
++			}
++			appendStringInfoString(buf, " END AS DECIMAL(19,0))");
++			return;
++		}
++		if (funcoid == F_REGEXP_REPLACE_TEXT_TEXT_TEXT)
++		{
++			appendStringInfoString(buf, "regexp_replace(");
++			foreach(l, expr->args)
++			{
++				get_rule_expr(lfirst(l), context, true);
++				appendStringInfoString(buf, ", ");
++			}
++			/* PostgreSQL's default mode lets a dot match newlines. */
++			appendStringInfoString(buf, "'s')");
++			return;
++		}
++	}
++
+ 	/*
+ 	 * If the function call came from an implicit coercion, then just show the
+ 	 * first argument --- unless caller wants to see implicit coercions.
+@@ -10921,10 +10994,56 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
+ /*
+  * get_agg_expr			- Parse back an Aggref node
+  */
++static bool
++prism_exact_average(Aggref *aggref, deparse_context *context, Aggref *original_aggref)
++{
++	Oid function = aggref->aggfnoid;
++	bool integer = function == F_AVG_INT2 || function == F_AVG_INT4 || function == F_AVG_INT8;
++	bool narrow_sum = function == F_AVG_INT2 || function == F_AVG_INT4;
++	StringInfo buf = context->buf;
++
++	if (!integer && function != F_AVG_NUMERIC)
++		return false;
++	appendStringInfoString(buf, "system.main.prism_pg_numeric_avg(");
++	if (integer)
++		appendStringInfoString(buf, narrow_sum ? "CAST(CAST(" : "CAST(");
++	get_agg_expr_helper(aggref, context, original_aggref, "sum", NULL, false);
++	if (narrow_sum)
++		appendStringInfoString(buf, " AS BIGINT)");
++	if (integer)
++		appendStringInfoString(buf, " AS DECIMAL(38,0))");
++	appendStringInfoString(buf, ", ");
++	get_agg_expr_helper(aggref, context, original_aggref, "count", NULL, false);
++	appendStringInfoChar(buf, ')');
++	return true;
++}
++
+ static void
+ get_agg_expr(Aggref *aggref, deparse_context *context,
+ 			 Aggref *original_aggref)
+ {
++	Oid function = aggref->aggfnoid;
++	bool narrow_sum = function == F_AVG_INT2 || function == F_AVG_INT4;
++
++	if (pgduckdb_prism_finishes_numeric((Node *) aggref) &&
++		(function == F_AVG_NUMERIC || function == F_AVG_INT8 || narrow_sum))
 +	{
 +		StringInfo buf = context->buf;
 +
-+		appendStringInfoString(buf, "system.main.prism_pg_numeric_avg(");
++		/* The mirror computes the aggregate state. PG finishes the division. */
++		appendStringInfoString(buf, "struct_pack(prism_dividend := ");
++		if (narrow_sum)
++			appendStringInfoString(buf, "CAST(");
 +		get_agg_expr_helper(aggref, context, original_aggref, "sum", NULL, false);
-+		appendStringInfoString(buf, ", ");
++		if (narrow_sum)
++			appendStringInfoString(buf, " AS BIGINT)");
++		appendStringInfoString(buf, ", prism_divisor := ");
 +		get_agg_expr_helper(aggref, context, original_aggref, "count", NULL, false);
 +		appendStringInfoChar(buf, ')');
 +		return;
 +	}
++	if (pgduckdb_prism_deparsing() && prism_exact_average(aggref, context, original_aggref))
++		return;
  	get_agg_expr_helper(aggref, context, original_aggref, NULL, NULL,
  						false);
  }
-@@ -11652,6 +11723,33 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
+@@ -11552,6 +11671,33 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
  
  	extval = OidOutputFunctionCall(typoutput, constval->constvalue);
  

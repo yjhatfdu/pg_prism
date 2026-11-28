@@ -1,8 +1,10 @@
 # pg_prism 预研记录
 
+[English](mirror-upstream-notes.en.md)
+
 2026-11-26 · PostgreSQL 19.0 · macOS arm64
 
-本文记录最初的联通实验和当时规划的实现范围。当前版本的安装、SQL 在线启用和使用限制见 [README](../README.md)、[安装指南](install.md) 和 [查询路由](query-routing.md)。
+本文记录最初的联通实验和当时规划的实现范围。当前版本的安装、SQL 在线启用和使用限制见 [README](../README.zh.md)、[安装指南](install.zh.md) 和 [查询路由](query-routing.md)。
 
 pg_prism 的权威数据保留在 PostgreSQL Heap。每个启用镜像的 PG 数据库在每个节点上由**一个 PostgreSQL background worker 持有一个持久化 DuckDB 实例**。Worker 在这个实例中启动 Quack，并持有本地写连接。各 PG backend 为镜像查询建立 Quack 客户端连接，将完整分析 SQL 发到共享实例执行。普通会话走 PG，分析会话显式开启 `prism.enabled` 后才尝试路由。
 
@@ -66,7 +68,7 @@ PostgreSQL 使用发布源码包 `postgresql-19.0.tar.bz2`，SHA-256 为 `a89fd7
 
 源码链接 [PG walsender](https://github.com/postgres/postgres/blob/5c839a2a08b9b87a349be97371fac6c5a2873b10/src/backend/replication/walsender.c#L1255) · [PG SQL 解码路径](https://github.com/postgres/postgres/blob/5c839a2a08b9b87a349be97371fac6c5a2873b10/src/backend/replication/logical/logicalfuncs.c#L99) · [规划 hook](https://github.com/duckdb/pg_duckdb/blob/4e921ffbe4a16b3caec6cf24ca0151fa9d88032d/src/pgduckdb_hooks.cpp#L264) · [DuckDB prepare](https://github.com/duckdb/pg_duckdb/blob/4e921ffbe4a16b3caec6cf24ca0151fa9d88032d/src/pgduckdb_planner.cpp#L180) · [CustomScan](https://github.com/duckdb/pg_duckdb/blob/4e921ffbe4a16b3caec6cf24ca0151fa9d88032d/src/pgduckdb_node.cpp#L119) · [Heap 扫描器](https://github.com/duckdb/pg_duckdb/blob/4e921ffbe4a16b3caec6cf24ca0151fa9d88032d/src/scan/postgres_table_reader.cpp#L54)
 
-## 第一版的实现边界
+## 当时规划的第一版范围
 
 ### Worker、全量构建与增量写入
 
@@ -83,7 +85,7 @@ PostgreSQL 使用发布源码包 `postgresql-19.0.tar.bz2`，SHA-256 为 `a89fd7
 - Quack 在 loopback 上监听，使用 Prism 内部凭据和服务端只读授权，查询通道仅暴露认可的镜像 SQL。Quack 默认 token 验证之后会放行完整 SQL，生产路径需要验证独立读授权和内部连接隔离。 [Quack 2.0 机制](https://duckdb.org/docs/2.0/quack/overview) · [Quack 鉴权](https://duckdb.org/docs/2.0/quack/security) · [PG 19 后台 worker](https://www.postgresql.org/docs/19/bgworker.html)
 - 工作进程不可用、镜像状态变化、延迟超限或 SQL 形态不支持时，使用保持 PG 快照和输出描述的原生计划。执行前校验开关、角色、镜像代和可用性，在首行之前决定执行路径。预备语句和 `SET LOCAL` 回滚都要覆盖计划失效测试。
 
-## 进入实现的验收条件
+## 当时拟定的验收条件
 
 - **P0** 在源码编译的 PG 19.0 上验证 worker 内嵌 DuckDB 和 Quack、多个 PG backend 查询、提交后可见及槽推进。当前仅覆盖单整型列和插入批次，读取以实验 SQL 显式调用 Quack。还要验证 C++ 远程 prepare、取消、连接重建和线程信号行为。
 - **P1** 实现同一 worker 下单表从配对快照全量初始化、追平 CDC、Quack 查询的完整路径，覆盖 INSERT、UPDATE、DELETE 和回滚。验收包含关闭开关、重建中、镜像缺失、RLS、撤销列权限和强制 generic plan，均检查查询结果、输出类型及 `EXPLAIN`。

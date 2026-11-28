@@ -82,6 +82,7 @@ extern char *prism_directory;
 extern bool prism_directory_is_default;
 extern char *prism_extension_directory;
 extern int prism_poll_ms;
+extern int prism_duckdb_threads;
 extern int prism_batch_rows;
 extern int prism_flush_ms;
 extern bool prism_flush_at_wal_end;

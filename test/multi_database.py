@@ -4,6 +4,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -37,6 +38,17 @@ def multi_database_test(node):
             "SELECT worker_pid, state, slot_acquired FROM prism.node_status;", database
         )
 
+    def thread_counts():
+        matches = re.findall(r"pg_prism DuckDB threads for database (\d+): (\d+)", node.log.read_text())
+        return {int(oid): int(count) for oid, count in matches}
+
+    def mirror_ports(database):
+        ports = node.pg(
+            "SELECT substring(prism.reader_sql(tab) FROM 'quack:127[.]0[.]0[.]1:([0-9]+)') "
+            "FROM (VALUES ('orders'::regclass), ('customers'::regclass)) AS r(tab);", database
+        )
+        return tuple(map(int, ports.splitlines()))
+
     try:
         node.initialize()
         config = node.data / "postgresql.conf"
@@ -61,6 +73,7 @@ def multi_database_test(node):
             settings.write("prism.databases = " + config_path('postgres, "Reporting East"') + "\n")
         node.start()
         assert node.pg("SHOW prism.quack_port;") == "0"
+        assert node.pg("SHOW prism.duckdb_threads;") == "0"
 
         for database in databases:
             if database == second:
@@ -78,21 +91,29 @@ def multi_database_test(node):
         assert set(line.split("|")[0] for line in slots.splitlines()) == set(databases), slots
         assert len(list(node.mirrors.glob("prism_*.duckdb"))) == 2
 
-        endpoints = set()
+        endpoints = {}
         for database, expected in zip(databases, (30, 300)):
             routed_total(database, expected)
             plan = node.pg("SET prism.require_mirror=on; EXPLAIN (ANALYZE, COSTS OFF) " + query, database)
             assert "PrismMirrorScan" in plan and "HASH_JOIN" in plan
-            ports = node.pg(
-                "SELECT substring(prism.reader_sql(tab) FROM 'quack:127[.]0[.]0[.]1:([0-9]+)') "
-                "FROM (VALUES ('orders'::regclass), ('customers'::regclass)) AS r(tab);", database
-            )
-            orders_port, customers_port = map(int, ports.splitlines())
-            assert 1 <= orders_port == customers_port <= 65535, ports
-            endpoints.add(orders_port)
+            orders_port, customers_port = mirror_ports(database)
+            assert 1 <= orders_port == customers_port <= 65535, (orders_port, customers_port)
+            endpoints[database] = orders_port
             assert node.pg("SELECT database_name FROM prism.disk_usage WHERE total_bytes>0;", database) == database
             assert node.pg("SELECT count(checkpointed_data_bytes) FROM prism.table_disk_usage;", database) == "2"
-        assert len(endpoints) == 2
+        assert len(set(endpoints.values())) == 2
+
+        database_oids = {int(node.pg("SELECT oid FROM pg_database WHERE datname=current_database();", database))
+                         for database in databases}
+        automatic_threads = thread_counts()
+        assert set(automatic_threads) == database_oids and min(automatic_threads.values()) >= 1
+        for threads in (1, 6):
+            node.pg(f"ALTER SYSTEM SET prism.duckdb_threads = {threads}; SELECT pg_reload_conf();")
+            wait_for(thread_counts, dict.fromkeys(database_oids, threads), timeout=30)
+            for database, expected in zip(databases, (30, 300)):
+                assert state(database) == worker_states[database]
+                assert mirror_ports(database) == (endpoints[database], endpoints[database])
+                routed_total(database, expected)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             changed_first = pool.submit(apply, first, """
@@ -109,6 +130,8 @@ def multi_database_test(node):
             changed_second.result()
         routed_total(first, 55)
         routed_total(second, 750)
+        node.pg("ALTER SYSTEM RESET prism.duckdb_threads; SELECT pg_reload_conf();")
+        wait_for(thread_counts, automatic_threads, timeout=30)
 
         worker_pid = int(worker_states[first].split("|")[0])
         psql = [node.bindir / "psql", "-XAtq", "-vON_ERROR_STOP=1", *node.connection, "-d", first]
@@ -186,4 +209,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="prism-databases-", dir="/tmp") as directory:
         node = Node(args.pg_bin.resolve(), None, Path(directory).resolve())
         multi_database_test(node)
-    print("PASS: two databases with identical source OIDs, independent CDC, routing and rebuilds")
+    print("PASS: two databases with identical source OIDs, independent CDC, routing, rebuilds and thread reload")

@@ -1,5 +1,7 @@
 # DuckDB Postgres Scanner 初始化实验
 
+[English](initialization-postgres-experiment.en.md) · [镜像运维](operations.md#cdc-批次和源表-ddl)
+
 2026-11-26，在 Apple M1 Max 上使用源码构建的 PostgreSQL 19.0、DuckDB 2.0.1 和官方 `postgres_scanner` 扩展 `8b9d0bbe8d`。两种路径在同一个 `pg_prism` 实验版本中运行，使用相同的 PG 逻辑槽、DuckDB 镜像结构、主键索引、两个 DuckDB 线程和现有 CDC。Scanner 通过 Unix socket 连接节点本地 PG，使用二进制 `COPY`，每个扫描任务覆盖 128 个 Heap 页。
 
 ## 快照与 CDC

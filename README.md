@@ -1,75 +1,59 @@
 # pg_prism
 
-pg_prism is a PostgreSQL extension that maintains local DuckDB mirrors of ordinary Heap tables. PostgreSQL handles transactions and remains the source of truth. Applications can route supported analytical `SELECT` queries to the mirrors through their existing PostgreSQL connections.
+[简体中文](README.zh.md)
 
-For each PostgreSQL database with registered mirrors, a background worker takes a consistent Heap snapshot, decodes local WAL through a persistent logical replication slot, and applies committed changes to DuckDB in batches. Mirrors within a database share one DuckDB instance and one loopback Quack service. Physical replicas discover mirror registrations through WAL replay and build their own local mirrors.
+pg_prism maintains local DuckDB mirrors of PostgreSQL Heap tables. PostgreSQL handles transactions and remains the source of truth. Applications can route supported analytical `SELECT` queries to the mirrors over their existing PostgreSQL connections.
 
-## What it supports
-
-- Online activation of additional databases through SQL, with independent CDC and query routing per database.
-- Asynchronous replication of inserts, updates, deletes, and truncation, with persistent WAL progress across restart.
-- Single-column and composite primary keys using integers, UUIDs, `text`, and `varchar`.
-- Query routing for supported filters, joins, aggregates, CTEs, window functions, and bound parameters.
-- PostgreSQL fallback, strict mirror-only execution, and optional WAL freshness requirements.
-- Per-table status, disk usage and rebuilds, node-local recovery, and a configurable WAL retention limit.
+Each database with registered mirrors has a background worker that builds a consistent Heap snapshot and batches changes from a persistent logical replication slot. The mirrors share a single DuckDB instance and a loopback Quack service. Physical standbys discover registrations through WAL replay and build their own local mirrors.
 
 ## Install
 
-The current build targets **PostgreSQL 19** with server headers and PGXS. It uses [DuckDB 2.0.1](https://github.com/duckdb/duckdb/releases/tag/v2.0.1) as a shared library and [pg_duckdb 1.2.2](https://github.com/duckdb/pg_duckdb/releases/tag/v1.2.2) built against the same library. Apply the [Prism adapter](patches/pg_duckdb-prism-executor.patch) to pg_duckdb for transparent SQL routing. See the [installation guide](docs/install.md) for the dependency build and upgrade steps.
-
-From this repository, build and install against the PostgreSQL instance that will load the extension.
-
-```sh
-export PG_CONFIG=/path/to/postgresql/bin/pg_config
-export DUCKDB_INCLUDEDIR=/path/to/duckdb/include
-export DUCKDB_LIBDIR=/path/to/duckdb/lib
-
-make
-make install
-```
-
-The build stages the signed Quack and httpfs plugins for the target DuckDB platform. `make install` installs both alongside the PostgreSQL extension files. The worker and the routing adapter load them from disk. Package builders can supply existing signed files with `DUCKDB_BUNDLE_DIR` and stage the installation with PGXS `DESTDIR`.
+The source build targets **PostgreSQL 18 and 19**, **DuckDB 2.0.1**, and **pg_duckdb 1.2.2** with the Prism adapter. Both modules share one DuckDB library, and the package includes signed Quack and httpfs extensions. CI builds packages for Darwin arm64 and Linux amd64 and arm64. Set `wal_level = logical` on PostgreSQL 18 before registering mirrors. [Install and platform verification](docs/install.md#platforms-and-duckdb-assets) · [CI packages](docs/install.md#build-and-install-a-ci-package)
 
 ## Quickstart
 
-Preload both libraries once at PostgreSQL startup, preserving any libraries already configured.
-
-```conf
-shared_preload_libraries = 'pg_duckdb,pg_prism'
-```
-
-In pg_prism 0.1.8, the default setup uses PostgreSQL 19's built-in `wal_level = replica` and `output_plugin_libraries` settings. Connect to a UTF-8 database as a PostgreSQL superuser. The first committed mirror registration starts its worker. Repeat the SQL in any additional database while PostgreSQL is running.
+The [quick start](docs/quickstart.md) walks through a private PostgreSQL cluster, the first mirror, a DuckDB execution plan, and an update followed through CDC. On an instance with both libraries preloaded, register an existing `orders` table in its database.
 
 ```sql
 CREATE EXTENSION pg_prism CASCADE;
-
-CREATE TABLE orders (
-    id bigint PRIMARY KEY,
-    amount bigint NOT NULL
-);
-
-INSERT INTO orders VALUES (1, 10), (2, 20);
 SELECT prism.create_mirror('orders');
 SELECT source, state, reason FROM prism.status;
 ```
 
-Check `prism.status` until the mirror is `ready`, then enable routing in the reporting session. `EXPLAIN ANALYZE` reports the path used for the query.
+Once the mirror is `ready`, enable routing for the reporting session.
 
 ```sql
 SET prism.enabled = on;
-
-EXPLAIN (ANALYZE, COSTS OFF)
-SELECT sum(amount) FROM orders WHERE id >= 1;
+EXPLAIN (ANALYZE, COSTS OFF) SELECT sum(amount) FROM orders;
 ```
 
-A routed query reports `Execution: Shared DuckDB via pg_duckdb and Quack` under `PrismMirrorScan`. The same node includes the DuckDB operator tree. Text plans follow PostgreSQL's indentation and `FORMAT JSON` returns structured operators. `EXPLAIN ANALYZE` gets DuckDB's profile from one remote execution. The [query-routing guide](docs/query-routing.md) covers bound parameters, role setup, connection pools, strict mode, and reads after a commit.
+A routed plan shows `PrismMirrorScan` and `Execution: Shared DuckDB via pg_duckdb and Quack`. Use `prism.require_mirror = on` when the session requires mirror execution. Cost-based selection between PostgreSQL and the mirror is experimental. It defaults to `off` and can be enabled for a reporting session with `SET prism.cost_based_routing = on`. [Query routing](docs/query-routing.en.md)
+
+## What it supports
+
+- Permanent, standalone Heap tables in UTF-8 databases with supported column types and a primary key. Integer, UUID and string keys support single-column and composite forms.
+- Asynchronous replication of committed inserts, updates, deletes and truncation, with persistent WAL progress and per-table schema synchronization.
+- Analytical queries with supported filters, joins, aggregates, CTEs, window functions and bound parameters. Original PostgreSQL table and column privileges still apply.
+- Online activation per database, local builds on physical standbys, mirror and disk usage views, per-table rebuilds and configurable WAL retention.
 
 ## Status and limits
 
-`prism.status` reports per-table progress. `prism.node_status` reports worker health and WAL retention. `prism.disk_usage` reports local DuckDB file usage and `prism.table_disk_usage` estimates checkpointed data bytes per mirror. If retained WAL exceeds `prism.max_slot_wal_keep_size`, the worker pauses and releases its slot. An administrator can resume the affected node with `prism.resume_mirrors()`. See [mirror operations](docs/operations.md) for rebuild, recovery, and standby procedures.
+Use `prism.status` for per-table readiness and `prism.node_status` for worker health and retained WAL. The default Prism slot limit is 10 GB. A worker exceeding that limit pauses and releases its slot. [Monitoring and recovery](docs/operations.en.md)
 
-Each database activated through SQL has its own worker, logical slot, files, and automatically assigned Quack port. The mirror directory defaults to a sibling of PGDATA named `<PGDATA>.pg_prism`. See [database activation and defaults](docs/install.md#activate-databases-through-sql) for installation and storage details.
+PostgreSQL serves writes, transaction-sensitive reads and queries that need row-level security. Mirror routing is opt-in and reads asynchronously applied data. [Application semantics](docs/query-routing.en.md) · [Mirror operations](docs/operations.en.md)
 
-Prism mirrors UTF-8, permanent standalone Heap tables with a supported primary key and column types. Partitioned tables and tables with row-level security fall outside the mirror scope. Writes and transaction-sensitive reads use PostgreSQL.
+## Documentation
 
-pg_prism is under active development. The [supported query shapes and fallback rules](docs/query-routing.md) describe the tested routing surface.
+| Topic | English | 中文 |
+| --- | --- | --- |
+| First mirror and CDC check | [Quick start](docs/quickstart.md) | [快速开始](docs/quickstart.zh.md) |
+| Build, installation and upgrades | [Install](docs/install.md) | [安装](docs/install.zh.md) |
+| Session settings, freshness and EXPLAIN | [Query routing](docs/query-routing.en.md) | [查询路由](docs/query-routing.md) |
+| Monitoring, recovery and standby setup | [Operations](docs/operations.en.md) | [镜像运维](docs/operations.md) |
+| Workloads, commands and results | [Benchmark plan](docs/benchmark-plan.en.md) | [基准实验](docs/benchmark-plan.md) |
+| Single tables up to 100M rows | [Benchmark report](docs/benchmarks/single-table.en.md) | [基准报告](docs/benchmarks/single-table.zh.md) |
+| ClickBench at 10M and 50M rows | [Benchmark report](docs/benchmarks/clickbench.en.md) | [基准报告](docs/benchmarks/clickbench.zh.md) |
+| TPC-H through SF 3 | [Benchmark results](docs/benchmark-plan.en.md#sf-01-1-and-3-results) | [实测结果](docs/benchmark-plan.md#sf-0113-实测) |
+| Experimental automatic routing on ClickBench and TPC-H | [Per-query timings](docs/benchmarks/auto-routing.en.md) | [逐条计时](docs/benchmarks/auto-routing.zh.md) |
+| Snapshot initialization experiment | [Scanner experiment](docs/initialization-postgres-experiment.en.md) | [Scanner 实验](docs/initialization-postgres-experiment.md) |
+| Design and early experiments | [Research notes](docs/mirror-upstream-notes.en.md) | [预研记录](docs/mirror-upstream-notes.md) |

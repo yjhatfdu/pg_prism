@@ -12,6 +12,7 @@
 #include "catalog/pg_index.h"
 #include "catalog/pg_shseclabel.h"
 #include "catalog/pg_type_d.h"
+#include "commands/dbcommands.h"
 #include "commands/extension.h"
 #include "commands/seclabel.h"
 #include "commands/trigger.h"
@@ -47,8 +48,8 @@
 
 #include "pg_prism.h"
 
-#if PG_VERSION_NUM < 190000 || PG_VERSION_NUM >= 200000
-#error pg_prism currently requires PostgreSQL 19
+#if PG_VERSION_NUM < 180000 || PG_VERSION_NUM >= 200000
+#error pg_prism requires PostgreSQL 18 or 19
 #endif
 
 PG_MODULE_MAGIC_EXT(.name = "pg_prism", .version = "0.1.8");
@@ -74,6 +75,7 @@ char *prism_directory;
 bool prism_directory_is_default;
 char *prism_extension_directory;
 int prism_poll_ms;
+int prism_duckdb_threads;
 int prism_batch_rows;
 int prism_flush_ms;
 bool prism_flush_at_wal_end;
@@ -117,6 +119,15 @@ static bool prism_state_initialized;
 static dsa_area *prism_shared_area;
 
 static void
+initialize_database_states(int tranche)
+{
+    memset(prism_database_states, 0, prism_state_count * sizeof(PrismDatabaseState));
+    for (int i = 0; i < prism_state_count; i++)
+        LWLockInitialize(&prism_database_states[i].mutex, tranche);
+}
+
+#if PG_VERSION_NUM >= 190000
+static void
 prism_shmem_request(void *arg)
 {
     if (prism_state_count)
@@ -128,20 +139,58 @@ prism_shmem_request(void *arg)
 static void
 prism_shmem_init(void *arg)
 {
-    int tranche;
-
-    if (!prism_state_count)
-        return;
-    tranche = LWLockNewTrancheId("pg_prism state");
-    memset(prism_database_states, 0, prism_state_count * sizeof(PrismDatabaseState));
-    for (int i = 0; i < prism_state_count; i++)
-        LWLockInitialize(&prism_database_states[i].mutex, tranche);
+    if (prism_state_count)
+        initialize_database_states(LWLockNewTrancheId("pg_prism state"));
 }
 
 static const ShmemCallbacks prism_shmem_callbacks = {
     .request_fn = prism_shmem_request,
     .init_fn = prism_shmem_init,
 };
+#else
+static shmem_request_hook_type previous_shmem_request;
+static shmem_startup_hook_type previous_shmem_startup;
+
+static void
+prism_shmem_request(void)
+{
+    if (previous_shmem_request)
+        previous_shmem_request();
+    if (prism_state_count)
+    {
+        RequestAddinShmemSpace(mul_size(prism_state_count, sizeof(PrismDatabaseState)));
+        RequestNamedLWLockTranche("pg_prism state", 1);
+    }
+}
+
+static void
+prism_shmem_init(void)
+{
+    bool found;
+
+    if (previous_shmem_startup)
+        previous_shmem_startup();
+    if (!prism_state_count)
+        return;
+
+    LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
+    prism_database_states = ShmemInitStruct("pg_prism status",
+                                            mul_size(prism_state_count, sizeof(PrismDatabaseState)), &found);
+    if (!found)
+        initialize_database_states(GetNamedLWLockTranche("pg_prism state")->lock.tranche);
+    LWLockRelease(AddinShmemInitLock);
+}
+
+static void
+initialize_area_handle(void *memory)
+{
+    dsa_area *area = dsa_create(GetNamedLWLockTranche("pg_prism state")->lock.tranche);
+
+    dsa_pin(area);
+    *(dsa_handle *) memory = dsa_get_handle(area);
+    dsa_detach(area);
+}
+#endif
 
 static void
 read_database_config(void)
@@ -275,7 +324,9 @@ configure_worker(BackgroundWorker *worker, int index, Oid database)
     memcpy(worker->bgw_extra, &index, sizeof(index));
     if (OidIsValid(database))
     {
+#if PG_VERSION_NUM >= 190000
         worker->bgw_flags |= BGWORKER_INTERRUPTIBLE;
+#endif
         worker->bgw_restart_time = BGW_NEVER_RESTART;
     }
 }
@@ -691,6 +742,8 @@ _PG_init(void)
                                PGC_POSTMASTER, 0, NULL, NULL, NULL);
     DefineCustomIntVariable("prism.quack_port", "Base loopback TCP port for a fixed database list, or 0 for automatic allocation.",
                             NULL, &prism_quack_port, 0, 0, 65535, PGC_POSTMASTER, 0, NULL, NULL, NULL);
+    DefineCustomIntVariable("prism.duckdb_threads", "DuckDB thread count per mirror worker, or 0 for DuckDB's default.",
+                            NULL, &prism_duckdb_threads, 0, 0, PG_INT32_MAX, PGC_SIGHUP, 0, NULL, NULL, NULL);
     DefineCustomIntVariable("prism.poll_ms", "Delay while waiting for configuration or WAL.",
                             NULL, &prism_poll_ms, 100, 10, 10000, PGC_POSTMASTER, GUC_UNIT_MS, NULL, NULL, NULL);
     DefineCustomIntVariable("prism.batch_rows", "Distinct pending keys that trigger a CDC flush.",
@@ -710,7 +763,14 @@ _PG_init(void)
     read_database_config();
     prism_state_count = prism_automatic_databases() ? Max(0, max_worker_processes - 1) : prism_database_count;
     *find_rendezvous_variable("pg_prism_database_is_configured") = (void *) prism_database_is_configured;
+#if PG_VERSION_NUM >= 190000
     RegisterShmemCallbacks(&prism_shmem_callbacks);
+#else
+    previous_shmem_request = shmem_request_hook;
+    shmem_request_hook = prism_shmem_request;
+    previous_shmem_startup = shmem_startup_hook;
+    shmem_startup_hook = prism_shmem_init;
+#endif
 
     if (!prism_state_count)
         return;
@@ -754,7 +814,17 @@ prism_state_area(void)
     {
         bool found;
 
+#if PG_VERSION_NUM >= 190000
         prism_shared_area = GetNamedDSA("pg_prism mirror state", &found);
+#else
+        MemoryContext previous = MemoryContextSwitchTo(TopMemoryContext);
+        dsa_handle *handle = GetNamedDSMSegment("pg_prism mirror state", sizeof(dsa_handle),
+                                               initialize_area_handle, &found);
+
+        prism_shared_area = dsa_attach(*handle);
+        dsa_pin_mapping(prism_shared_area);
+        MemoryContextSwitchTo(previous);
+#endif
     }
     return prism_shared_area;
 }
@@ -1339,7 +1409,15 @@ prism_create_mirror(PG_FUNCTION_ARGS)
                         errhint("Preload pg_prism and allow at least two background worker processes for automatic activation.")));
     if (!prism_database_is_configured())
         ereport(ERROR, (errmsg("this database is not configured for pg_prism")));
+#if PG_VERSION_NUM >= 190000
     CheckSlotRequirements(false);
+#else
+    CheckSlotRequirements();
+    if (wal_level < WAL_LEVEL_LOGICAL)
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                        errmsg("pg_prism requires wal_level = logical on PostgreSQL 18"),
+                        errhint("Set wal_level = logical in postgresql.conf and restart PostgreSQL.")));
+#endif
 
     relation = table_open(source, AccessShareLock);
     prism_validate_source(relation);

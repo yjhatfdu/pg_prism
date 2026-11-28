@@ -11,6 +11,7 @@ from smoke import config_path, run, wait_for
 class Node:
     def __init__(self, bindir, extensions, root):
         self.bindir = bindir
+        self.pg_major = int(run([bindir / "pg_config", "--version"]).stdout.split()[1].split(".")[0])
         self.data = root / "data"
         self.sockets = root / "socket"
         self.mirrors = root / "mirrors"
@@ -35,11 +36,12 @@ class Node:
                 "wal_level = logical\n"
                 "hot_standby_feedback = on\n"
                 "shared_preload_libraries = 'pg_duckdb,pg_prism'\n"
-                "output_plugin_libraries = 'pgoutput,test_decoding,pg_prism'\n"
                 "prism.database = 'postgres'\n"
                 f"prism.directory = {config_path(self.mirrors)}\n"
                 "prism.poll_ms = 30\n"
             )
+            if self.pg_major >= 19:
+                config.write("output_plugin_libraries = 'pgoutput,test_decoding,pg_prism'\n")
             if self.extensions:
                 config.write(
                     f"prism.extension_directory = {config_path(self.extensions)}\n"

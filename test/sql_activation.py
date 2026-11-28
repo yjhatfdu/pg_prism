@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise SQL-only database activation under PostgreSQL 19 defaults."""
+"""Exercise SQL-only database activation and the version-specific WAL setup."""
 
 import argparse
 from pathlib import Path
@@ -17,6 +17,8 @@ class SqlActivationNode(Node):
                 f"unix_socket_directories = {config_path(self.sockets)}\n"
                 "shared_preload_libraries = 'pg_duckdb,pg_prism'\n"
             )
+            if self.pg_major < 19:
+                settings.write("wal_level = logical\n")
 
 
 def create_orders(node, database, amount):
@@ -41,8 +43,11 @@ def sql_activation_test(node):
         node.initialize()
         node.start()
         started_at = node.pg("SELECT pg_postmaster_start_time();")
-        assert node.pg("SHOW wal_level; SHOW effective_wal_level;") == "replica\nreplica"
-        assert "pg_prism" not in node.pg("SHOW output_plugin_libraries;")
+        if node.pg_major >= 19:
+            assert node.pg("SHOW wal_level; SHOW effective_wal_level;") == "replica\nreplica"
+            assert "pg_prism" not in node.pg("SHOW output_plugin_libraries;")
+        else:
+            assert node.pg("SHOW wal_level;") == "logical"
         assert node.pg("SHOW prism.database; SHOW prism.databases;") == ""
         mirror_directory = Path(str(node.data) + ".pg_prism")
         create_orders(node, "postgres", 10)
@@ -58,8 +63,9 @@ def sql_activation_test(node):
         ready("postgres")
         first_port = node.quack_port("postgres")
         first_pid = node.pg("SELECT worker_pid FROM prism.node_status;")
-        assert node.pg("SHOW effective_wal_level;") == "logical"
-        assert "pg_prism" not in node.pg("SHOW output_plugin_libraries;")
+        if node.pg_major >= 19:
+            assert node.pg("SHOW effective_wal_level;") == "logical"
+            assert "pg_prism" not in node.pg("SHOW output_plugin_libraries;")
         total("postgres", 10)
         slot_count(1)
 
