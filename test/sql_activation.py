@@ -28,6 +28,12 @@ def create_orders(node, database, amount):
 
 
 def sql_activation_test(node):
+    def check_output_plugins():
+        assert node.pg(
+            "SELECT NOT EXISTS (SELECT FROM pg_settings WHERE name='output_plugin_libraries' "
+            "AND setting LIKE '%pg_prism%');"
+        ) == "t"
+
     def ready(database):
         wait_for(lambda: node.pg("SELECT state FROM prism.status;", database), "ready", timeout=30)
 
@@ -45,9 +51,9 @@ def sql_activation_test(node):
         started_at = node.pg("SELECT pg_postmaster_start_time();")
         if node.pg_major >= 19:
             assert node.pg("SHOW wal_level; SHOW effective_wal_level;") == "replica\nreplica"
-            assert "pg_prism" not in node.pg("SHOW output_plugin_libraries;")
         else:
             assert node.pg("SHOW wal_level;") == "logical"
+        check_output_plugins()
         assert node.pg("SHOW prism.database; SHOW prism.databases;") == ""
         mirror_directory = Path(str(node.data) + ".pg_prism")
         create_orders(node, "postgres", 10)
@@ -65,7 +71,7 @@ def sql_activation_test(node):
         first_pid = node.pg("SELECT worker_pid FROM prism.node_status;")
         if node.pg_major >= 19:
             assert node.pg("SHOW effective_wal_level;") == "logical"
-            assert "pg_prism" not in node.pg("SHOW output_plugin_libraries;")
+        check_output_plugins()
         total("postgres", 10)
         slot_count(1)
 

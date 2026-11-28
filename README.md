@@ -8,7 +8,7 @@ Each database with registered mirrors has a background worker that builds a cons
 
 ## Install
 
-The source build targets **PostgreSQL 18 and 19**, **DuckDB 2.0.1**, and **pg_duckdb 1.2.2** with the Prism adapter. Both modules share one DuckDB library, and the package includes signed Quack and httpfs extensions. CI builds packages for Darwin arm64 and Linux amd64 and arm64. Set `wal_level = logical` on PostgreSQL 18 before registering mirrors. [Install and platform verification](docs/install.md#platforms-and-duckdb-assets) · [CI packages](docs/install.md#build-and-install-a-ci-package)
+The preview packages target **PostgreSQL 18.7 and 19.0**, **DuckDB 2.0.1**, and **pg_duckdb 1.2.2** with the Prism adapter. Both modules share one private DuckDB library, and the package includes signed Quack and httpfs extensions. CI builds packages for Darwin arm64 and Linux amd64 and arm64. Set `wal_level = logical` on PostgreSQL 18 before registering mirrors. [Install and platform verification](docs/install.md#platforms-and-duckdb-assets) · [CI packages](docs/install.md#build-and-install-a-ci-package)
 
 ## Quickstart
 
@@ -57,3 +57,7 @@ PostgreSQL serves writes, transaction-sensitive reads and queries that need row-
 | Experimental automatic routing on ClickBench and TPC-H | [Per-query timings](docs/benchmarks/auto-routing.en.md) | [逐条计时](docs/benchmarks/auto-routing.zh.md) |
 | Snapshot initialization experiment | [Scanner experiment](docs/initialization-postgres-experiment.en.md) | [Scanner 实验](docs/initialization-postgres-experiment.md) |
 | Design and early experiments | [Research notes](docs/mirror-upstream-notes.en.md) | [预研记录](docs/mirror-upstream-notes.md) |
+
+## Project
+
+The original pg_prism code is available under the PostgreSQL License. [License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)

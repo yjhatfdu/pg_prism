@@ -40,8 +40,6 @@ class Node:
                 f"prism.directory = {config_path(self.mirrors)}\n"
                 "prism.poll_ms = 30\n"
             )
-            if self.pg_major >= 19:
-                config.write("output_plugin_libraries = 'pgoutput,test_decoding,pg_prism'\n")
             if self.extensions:
                 config.write(
                     f"prism.extension_directory = {config_path(self.extensions)}\n"

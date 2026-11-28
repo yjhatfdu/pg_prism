@@ -4,7 +4,7 @@
 
 ## 构建依赖
 
-准备 PostgreSQL 18 或 19 及服务端开发头文件、GNU Make、C 编译器，以及 DuckDB 2.0.1 的 C 头文件和动态库。使用目标 PostgreSQL 实例对应的 `pg_config`。打包流程从源码构建固定版本的 PostgreSQL 18.0 和 19.0。
+用 PGXS 从源码构建时，准备 PostgreSQL 18 或 19 及服务端开发头文件、GNU Make、C 编译器，以及 DuckDB 2.0.1 的 C 头文件和动态库。使用目标 PostgreSQL 实例对应的 `pg_config`。[CI 安装包](#构建与安装-ci-包)对应源码构建的 PostgreSQL 18.7 和 19.0。
 
 pg_duckdb 1.2.2 使用同一套 PostgreSQL 和 DuckDB 动态库。透明查询路由和 Quack 客户端的自动加载需要应用 [Prism 适配补丁](../patches/pg_duckdb-prism-executor.patch)。该补丁在提交 `4e921ffbe4a16b3caec6cf24ca0151fa9d88032d` 上验证。[PostgreSQL PGXS 文档](https://www.postgresql.org/docs/19/extend-pgxs.html)
 
@@ -12,13 +12,13 @@ pg_duckdb 1.2.2 使用同一套 PostgreSQL 和 DuckDB 动态库。透明查询�
 
 在目标 PostgreSQL 架构的原生环境中构建。下载对应归档并核对 SHA-256，归档内含动态库和 C 头文件。Makefile 按 DuckDB 平台标识获取 Quack 和 httpfs。[DuckDB 2.0.1 下载与校验和](https://github.com/duckdb/duckdb/releases/expanded_assets/v2.0.1) · [DuckDB 扩展分发](https://duckdb.org/docs/2.0/extensions/extension_distribution)
 
-| 目标 | DuckDB 平台 | 动态库归档 | pg_prism 验证状态 |
+| 目标 | DuckDB 平台 | 动态库归档 | CI 验收环境 |
 | --- | --- | --- | --- |
-| Darwin aarch64（`arm64`） | `osx_arm64` | `duckdb-shared-libs-osx-arm64.tar.gz` | 源码构建的 PostgreSQL 18.0 和 19.0 均通过整包安装和回归 |
-| Linux amd64（`x86_64`、glibc） | `linux_amd64` | `duckdb-shared-libs-linux-amd64.tar.gz` | 已在 QEMU 的 Ubuntu 24.04 x86-64 环境验证源码构建的 PostgreSQL 18.0 和 19.0 安装包 |
-| Linux aarch64（`arm64`、glibc） | `linux_arm64` | `duckdb-shared-libs-linux-arm64.tar.gz` | 源码构建的 PostgreSQL 18.0 和 19.0 均在 Ubuntu 24.04 上通过整包安装和回归 |
+| Darwin aarch64（`arm64`） | `osx_arm64` | `duckdb-shared-libs-osx-arm64.tar.gz` | macOS 26 arm64 |
+| Linux amd64（`x86_64`、glibc） | `linux_amd64` | `duckdb-shared-libs-linux-amd64.tar.gz` | Ubuntu 24.04 x86-64 |
+| Linux aarch64（`arm64`、glibc） | `linux_arm64` | `duckdb-shared-libs-linux-arm64.tar.gz` | Ubuntu 24.04 arm64 |
 
-两种 Linux 架构的三个上游二进制最高要求 `GLIBC_2.28` 和 `GLIBCXX_3.4.22`。编译出的 PostgreSQL 模块可能依赖更新的符号，应在准备支持的最老发行版上构建和验收。Alpine/musl 对应独立的 DuckDB 平台，需要单独构建和验证。macOS 的最低版本以整套包中实际编译的模块及其依赖为准。
+安装时以每份包的 `BUILD-MANIFEST.txt` 所列平台要求为准。CI 的 macOS 链接目标为 15.0，验收环境为 macOS 26。在 Ubuntu 24.04 上构建的 Linux 模块需要 glibc 2.38 或以上版本，以及宿主系统的 C++ 运行库和 `liblz4.so.1`。Ubuntu 可按需安装 `libstdc++6` 和 `liblz4-1`。Alpine/musl 和使用旧版 glibc 的发行版需要单独构建和验收。
 
 在 Apple Silicon 上，DuckDB 2.0.1 官方 Linux amd64 CLI 在 OrbStack 的 Rosetta 模式下拒绝了签名有效的 Quack 和 httpfs。切换到 OrbStack 的备用仿真后，原样的二进制和扩展文件通过了签名校验并成功加载。GitHub 工作流的 Linux amd64 作业使用原生 x86-64 runner。[OrbStack Rosetta 设置](https://docs.orbstack.dev/settings#use-rosetta-to-run-intel-code)
 
@@ -84,7 +84,7 @@ make -C "$prism_src" DUCKDB_LIBDIR="$pg_libdir" DUCKDB_BUNDLE_DIR=/path/to/signe
 
 PostgreSQL 19 默认的 `wal_level = replica` 会在创建第一个逻辑槽时启用逻辑 WAL，可用 `SHOW effective_wal_level` 查询当前级别。Prism worker 在自己的会话中放行其输出插件，实例的 `output_plugin_libraries` 可沿用默认配置。[PostgreSQL 19 逻辑解码](https://www.postgresql.org/docs/19/logicaldecoding-explanation.html)
 
-PostgreSQL 18 需要在主库的 `postgresql.conf` 设置 `wal_level = logical`，重启后用 `SHOW wal_level` 确认，再登记镜像。有物理备库时，主库生成的逻辑 WAL 也供备库上的 Prism 本地逻辑槽使用。PG 18 使用 `SHOW wal_level`，无需配置 `output_plugin_libraries`。[PostgreSQL 18 WAL 配置](https://www.postgresql.org/docs/18/runtime-config-wal.html)
+PostgreSQL 18 需要在主库的 `postgresql.conf` 设置 `wal_level = logical`，重启后用 `SHOW wal_level` 确认，再登记镜像。有物理备库时，主库生成的逻辑 WAL 也供备库上的 Prism 本地逻辑槽使用。PostgreSQL 18.7 也支持 `output_plugin_libraries`，Prism 在 worker 会话中配置其解码插件，实例可沿用默认允许列表。[PostgreSQL 18 WAL 配置](https://www.postgresql.org/docs/18/runtime-config-wal.html) · [PostgreSQL 18 输出插件配置](https://www.postgresql.org/docs/18/runtime-config-replication.html#GUC-OUTPUT-PLUGIN-LIBRARIES)
 
 ### 通过 SQL 按库启用
 
@@ -128,7 +128,7 @@ GRANT SELECT ON orders TO report_reader;
 
 升级到扩展表达式下推时，用当前适配补丁重新构建 pg_duckdb。精确数值转换及结果回传依赖配套的适配器。
 
-用新二进制启动 PostgreSQL 后，在每个安装了旧版本的可写数据库中执行升级。
+二进制发布版本记录在归档名和构建清单中。SQL 扩展版本已是 `0.1.8` 的库只需更新二进制并重启 PostgreSQL。用新二进制启动后，在 SQL 扩展版本早于 `0.1.8` 的每个可写库中执行升级。
 
 ```sql
 ALTER EXTENSION pg_prism UPDATE TO '0.1.8';
@@ -140,23 +140,29 @@ ALTER EXTENSION pg_prism UPDATE TO '0.1.8';
 
 ## 构建与安装 CI 包
 
-[打包工作流](../.github/workflows/build-package.yml)在 `macos-26`、`ubuntu-24.04` 和 `ubuntu-24.04-arm` 上从源码构建 PostgreSQL 18.0 和 19.0。每份归档解包安装到对应的 PostgreSQL 后，再验收查询路由、CDC、`EXPLAIN`、预备语句、多库启用、重启及热备。通过后将归档及 SHA-256 文件上传为 Actions artifacts。
+[打包工作流](../.github/workflows/build-package.yml)在 `macos-26`、`ubuntu-24.04` 和 `ubuntu-24.04-arm` 上从源码构建 PostgreSQL 18.7 和 19.0。工作流先验证安装器的兼容检查和失败回滚，再将归档安装到对应的 PostgreSQL，验收查询路由、CDC、`EXPLAIN`、预备语句、多库启用、重启及热备。通过后将归档及 SHA-256 文件上传为 Actions artifacts。
 
 也可在仓库根目录执行同一套流程。准备 C++17 编译器、bison、flex、LZ4 和 zlib 开发包、Git、curl 和 Python 3。示例中的构建目录由脚本创建。
 
 ```sh
-tools/build-package.sh 19.0 "$PWD/results/ci/local-pg19"
+tools/build-package.sh 18.7 "$PWD/results/ci/local-pg18.7"
 ```
 
-安装前核对归档的 SHA-256 并解压。更换已有模块前先停止目标实例。进入解压目录，以能写目标 PostgreSQL 安装目录的账号运行 `./install.sh /path/to/pg_config`。安装器会核对 PostgreSQL 版本与系统架构。liblz4 等平台依赖仍由系统提供。
+选择与 PostgreSQL 小版本及 CPU 架构对应的归档，将归档与校验文件置于同一目录。核对校验和，并在安装前停止目标实例。macOS 使用 `shasum -a 256 -c` 核对校验和。
+
+```sh
+archive=pg_prism-0.1.9-dev-pg18.7-linux-amd64.tar.gz
+sha256sum -c "$archive.sha256"
+tar -xzf "$archive"
+"./${archive%.tar.gz}/install.sh" /path/to/pg_config
+```
+
+使用有权写入两个 PostgreSQL 安装目录的账户。安装器会检查 PostgreSQL 版本、平台、运行库和包内文件的校验和。安装过程中遇到错误会从临时备份恢复已替换的文件。若需要在成功安装后回滚，请保留之前的兼容安装包或安装文件备份。
+
+两个 PostgreSQL 模块通过相对路径加载 `$(pg_config --pkglibdir)/pg_prism/` 中同一份 DuckDB 2.0.1 动态库。父目录中已有的 DuckDB 文件会保留。macOS 适配器静态链接 LZ4，Linux 使用宿主系统的 LZ4 和 C++ 运行库。Quack 和 httpfs 安装到 `$(pg_config --sharedir)/extension/pg_prism/`。构建时校验对应平台官方文件的哈希，DuckDB 加载时检查签名。
 
 ## GitHub 发布准备
 
-Git 仓库保留源码，按通过验证的 PostgreSQL 构建和平台发布离线归档。两个 PGXS 安装步骤使用同一个 `DESTDIR`。每份归档包含两个 PG 模块、对应的 control 和 SQL 文件、一份固定版本的 DuckDB 动态库、匹配的 Quack 和 httpfs 签名文件，以及许可证声明和构建清单。安装位置由目标实例的 `pg_config` 确定，liblz4 等系统依赖交给平台包管理器并注明运行要求。
+标签构建要求检出目录干净，并且标签与 `v<VERSION>` 一致。发布预览版时，使用该标签对应 CI 矩阵验收通过的归档及校验文件。包内的 `BUILD-MANIFEST.txt` 记录各组件版本、源码提交、上游二进制校验和及最低平台要求。[变更记录](../CHANGELOG.md) · [第三方许可声明](../THIRD_PARTY_NOTICES.md)
 
-发布前需补齐以下事项。
-
-- 确定 pg_prism 源码许可证，保留源自 PostgreSQL 的代码以及分发的 DuckDB、pg_duckdb、Quack、httpfs 和随附依赖的许可声明。[GitHub 仓库许可证](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/licensing-a-repository)
-- 确认 CI 矩阵通过，补上从 `v0.1.8` 升级的验收，并记录每种产物适用的 macOS 版本或 Linux ABI。[GitHub 托管运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
-- 用新标签和双语发行说明区分本次发布。记录 PostgreSQL 构建、pg_prism 与适配器提交、目标操作系统和 CPU，以及库、扩展和归档的来源与 SHA-256。通过 GitHub Releases 附上验收通过的产物。[GitHub Releases](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
-- 说明维护的版本范围和安全问题私下报告渠道。将双语文档、图表和回归测试纳入发布提交，使源码检出包含 README 引用的内容。
+发布前在 GitHub 仓库中启用私下漏洞报告，并确认 Security 页签提供报告入口。[安全政策](../SECURITY.md) · [GitHub 私下漏洞报告](https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/configuring-private-vulnerability-reporting-for-a-repository)

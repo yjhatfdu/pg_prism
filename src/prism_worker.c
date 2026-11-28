@@ -1942,10 +1942,9 @@ prism_worker_main(Datum arg)
     snprintf(slot_name, sizeof(slot_name), "pg_prism_%u", MyDatabaseId);
     SetConfigOption("DateStyle", "ISO, YMD", PGC_USERSET, PGC_S_SESSION);
     SetConfigOption("TimeZone", "UTC", PGC_USERSET, PGC_S_SESSION);
-#if PG_VERSION_NUM >= 190000
     /* Trust our output plugin in this worker without exposing it to replication clients. */
-    SetConfigOption("output_plugin_libraries", "pg_prism", PGC_SUSET, PGC_S_OVERRIDE);
-#endif
+    if (GetConfigOption("output_plugin_libraries", true, false) != NULL)
+        SetConfigOption("output_plugin_libraries", "pg_prism", PGC_SUSET, PGC_S_OVERRIDE);
     source_in_recovery = RecoveryInProgress();
     before_shmem_exit(close_worker, 0);
     PG_TRY();

@@ -4,7 +4,7 @@
 
 ## Prerequisites
 
-You need PostgreSQL 18 or 19 with the server development headers, GNU Make, a C compiler, and the DuckDB 2.0.1 C headers and shared library. Use the `pg_config` belonging to the target PostgreSQL instance. Package builds pin PostgreSQL 18.0 and 19.0 from source.
+For a PGXS source build, use PostgreSQL 18 or 19 with the server development headers, GNU Make, a C compiler, and the DuckDB 2.0.1 C headers and shared library. Use the `pg_config` belonging to the target PostgreSQL instance. The [CI packages](#build-and-install-a-ci-package) target source-built PostgreSQL 18.7 and 19.0.
 
 Install pg_duckdb 1.2.2 against the same PostgreSQL and DuckDB shared library. Transparent query routing and automatic loading of the packaged Quack client use the [Prism adapter patch](../patches/pg_duckdb-prism-executor.patch). The adapter is tested against commit `4e921ffbe4a16b3caec6cf24ca0151fa9d88032d`. [PostgreSQL PGXS documentation](https://www.postgresql.org/docs/19/extend-pgxs.html)
 
@@ -12,13 +12,13 @@ Install pg_duckdb 1.2.2 against the same PostgreSQL and DuckDB shared library. T
 
 Build in a native environment for the target PostgreSQL architecture. Download and verify the matching archive, which provides the shared library and C headers. The Makefile uses the platform identifier to fetch Quack and httpfs. [DuckDB 2.0.1 downloads and checksums](https://github.com/duckdb/duckdb/releases/expanded_assets/v2.0.1) · [DuckDB extension distribution](https://duckdb.org/docs/2.0/extensions/extension_distribution)
 
-| Target | DuckDB platform | Shared library archive | pg_prism verification |
+| Target | DuckDB platform | Shared library archive | CI acceptance host |
 | --- | --- | --- | --- |
-| Darwin aarch64 (`arm64`) | `osx_arm64` | `duckdb-shared-libs-osx-arm64.tar.gz` | Source-built PostgreSQL 18.0 and 19.0 package installation and regressions |
-| Linux amd64 (`x86_64`, glibc) | `linux_amd64` | `duckdb-shared-libs-linux-amd64.tar.gz` | Source-built PostgreSQL 18.0 and 19.0 package checks on Ubuntu 24.04 x86-64 under QEMU |
-| Linux aarch64 (`arm64`, glibc) | `linux_arm64` | `duckdb-shared-libs-linux-arm64.tar.gz` | Source-built PostgreSQL 18.0 and 19.0 package installation and regressions on Ubuntu 24.04 |
+| Darwin aarch64 (`arm64`) | `osx_arm64` | `duckdb-shared-libs-osx-arm64.tar.gz` | macOS 26 arm64 |
+| Linux amd64 (`x86_64`, glibc) | `linux_amd64` | `duckdb-shared-libs-linux-amd64.tar.gz` | Ubuntu 24.04 x86-64 |
+| Linux aarch64 (`arm64`, glibc) | `linux_arm64` | `duckdb-shared-libs-linux-arm64.tar.gz` | Ubuntu 24.04 arm64 |
 
-On both Linux targets, the three upstream objects require up to `GLIBC_2.28` and `GLIBCXX_3.4.22`. Build and test the PostgreSQL modules on the oldest distribution you intend to support, since they can require newer symbols. Alpine/musl uses a separate DuckDB platform and needs its own build and tests. On macOS, declare the deployment target for the complete package using the built modules and their dependencies.
+Use the platform minimum in each package's `BUILD-MANIFEST.txt` for installation. CI targets macOS 15.0 at link time and runs acceptance on macOS 26. The Linux modules built on Ubuntu 24.04 require glibc 2.38 or later and the host's C++ runtime and `liblz4.so.1`. On Ubuntu, install `libstdc++6` and `liblz4-1` if needed. Alpine/musl and older glibc distributions need separate builds and acceptance.
 
 On Apple Silicon, DuckDB 2.0.1's official Linux amd64 CLI rejected valid Quack and httpfs signatures under OrbStack's Rosetta backend. The same binaries and files loaded with signature checking enabled on OrbStack's fallback backend. The GitHub workflow uses a native x86-64 runner for Linux amd64. [OrbStack Rosetta setting](https://docs.orbstack.dev/settings#use-rosetta-to-run-intel-code)
 
@@ -84,7 +84,7 @@ Add `pg_duckdb` and `pg_prism` to the server's `shared_preload_libraries` alongs
 
 PostgreSQL 19's default `wal_level = replica` activates logical WAL when the first logical slot is created. `SHOW effective_wal_level` reports the active level. Each Prism worker allows its output plugin in its own session, so the instance's `output_plugin_libraries` can keep its default. [PostgreSQL 19 logical decoding](https://www.postgresql.org/docs/19/logicaldecoding-explanation.html)
 
-On PostgreSQL 18, set `wal_level = logical` in `postgresql.conf` on the primary and restart before registering mirrors. Verify it with `SHOW wal_level`. If you use physical standbys, the primary must generate logical WAL for their local Prism slots. PG 18 has no `output_plugin_libraries` or `effective_wal_level` setting. [PostgreSQL 18 WAL settings](https://www.postgresql.org/docs/18/runtime-config-wal.html)
+On PostgreSQL 18, set `wal_level = logical` in `postgresql.conf` on the primary and restart before registering mirrors. Verify it with `SHOW wal_level`. If you use physical standbys, the primary must generate logical WAL for their local Prism slots. PostgreSQL 18.7 also supports `output_plugin_libraries`. Prism configures its decoder in the worker session, so the instance can use the default allowlist. [PostgreSQL 18 WAL settings](https://www.postgresql.org/docs/18/runtime-config-wal.html) · [PostgreSQL 18 output plugin settings](https://www.postgresql.org/docs/18/runtime-config-replication.html#GUC-OUTPUT-PLUGIN-LIBRARIES)
 
 ### Activate databases through SQL
 
@@ -128,7 +128,7 @@ Stop PostgreSQL to install the updated pg_prism binary, matching pg_duckdb adapt
 
 Rebuild pg_duckdb with the current adapter patch when upgrading to the extended expression routing. The matching adapter is needed for exact numeric casts and result conversion.
 
-After starting PostgreSQL with the updated binaries, run the extension upgrade in each writable database that has an older version.
+The binary release version is recorded in the archive name and build manifest. A database already at SQL extension version `0.1.8` only needs the binary replacement and PostgreSQL restart. After starting PostgreSQL with the updated binaries, run the extension upgrade in each writable database at a SQL version earlier than `0.1.8`.
 
 ```sql
 ALTER EXTENSION pg_prism UPDATE TO '0.1.8';
@@ -140,23 +140,29 @@ Check `pg_available_extensions` to verify that PostgreSQL sees the installed fil
 
 ## Build and install a CI package
 
-The [package workflow](../.github/workflows/build-package.yml) builds PostgreSQL 18.0 and 19.0 from source on `macos-26`, `ubuntu-24.04`, and `ubuntu-24.04-arm`. It installs each archive into its build's PostgreSQL installation before testing query routing, CDC, `EXPLAIN`, prepared statements, two-database activation, restart, and hot standby. Successful builds upload an archive and SHA-256 file as Actions artifacts.
+The [package workflow](../.github/workflows/build-package.yml) builds PostgreSQL 18.7 and 19.0 from source on `macos-26`, `ubuntu-24.04`, and `ubuntu-24.04-arm`. It tests compatibility checks and rollback, then installs each archive into its build's PostgreSQL installation and exercises query routing, CDC, `EXPLAIN`, prepared statements, two-database activation, restart, and hot standby. Successful builds upload an archive and SHA-256 file as Actions artifacts.
 
 Run the same pipeline locally from the repository root with the build dependencies installed. It needs a C++17 compiler, bison, flex, LZ4 and zlib development files, Git, curl, and Python 3. The build directory in this example is created by the script.
 
 ```sh
-tools/build-package.sh 19.0 "$PWD/results/ci/local-pg19"
+tools/build-package.sh 18.7 "$PWD/results/ci/local-pg18.7"
 ```
 
-To install a matching archive, verify its SHA-256 and extract it. Stop the target instance before replacing existing modules. Run `./install.sh /path/to/pg_config` from the extracted directory, with write access to that PostgreSQL installation. The installer checks the recorded PostgreSQL version and host architecture. Platform dependencies such as liblz4 still come from the operating system.
+Choose the archive for your exact PostgreSQL patch release and architecture. Verify its checksum alongside the archive. On macOS, use `shasum -a 256 -c` for the checksum step. Stop the target server before installing the package.
+
+```sh
+archive=pg_prism-0.1.9-dev-pg18.7-linux-amd64.tar.gz
+sha256sum -c "$archive.sha256"
+tar -xzf "$archive"
+"./${archive%.tar.gz}/install.sh" /path/to/pg_config
+```
+
+Use an account with write access to both PostgreSQL install directories. The installer checks the PostgreSQL version, platform, runtime requirements, and payload hashes. Installation errors restore replaced files from temporary backups. For a later rollback after a successful install, keep the earlier compatible archive or a backup of the previous installation.
+
+Both PostgreSQL modules load one DuckDB 2.0.1 library from `$(pg_config --pkglibdir)/pg_prism/` by a module-relative path. The installer leaves any DuckDB library in the parent directory alone. The macOS adapter links LZ4 statically, and Linux uses the operating system's LZ4 and C++ runtime. Quack and httpfs live under `$(pg_config --sharedir)/extension/pg_prism/`. The build verifies the hashes of the official platform-specific assets, and DuckDB verifies their signatures at load time.
 
 ## Preparing a GitHub release
 
-Keep the Git checkout as source and publish an offline archive per tested PostgreSQL build and platform. Stage both PGXS installs under one `DESTDIR`. Each archive should include both PostgreSQL modules, their control and SQL files, one copy of the pinned DuckDB shared library, the matching signed Quack and httpfs files, license notices, and a build manifest. Use the target server's `pg_config` to resolve the install locations. Keep system dependencies such as liblz4 in the platform's package manager and document their runtime requirements.
+Tagged builds require a clean checkout and a tag matching `v<VERSION>`. Use the archives and checksums from that tag's completed CI matrix for the preview release. Each archive contains `BUILD-MANIFEST.txt` with build versions, source commits, upstream asset hashes, and the minimum platform version. [Changelog](../CHANGELOG.md) · [Third-party notices](../THIRD_PARTY_NOTICES.md)
 
-Before publishing, the project needs the following.
-
-- Choose the pg_prism source license and preserve notices for PostgreSQL-derived code and the redistributed DuckDB, pg_duckdb, Quack, httpfs, and bundled dependencies. [GitHub repository licensing](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/licensing-a-repository)
-- Review the CI matrix, add an upgrade test from `v0.1.8`, and record the supported macOS or Linux ABI for each artifact. [GitHub-hosted runner matrix](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
-- Cut a new tag for the release with bilingual notes. Record the PostgreSQL build, pg_prism and adapter commits, target OS and CPU, and the source and SHA-256 digests of the library, DuckDB extensions, and archives. Publish the checked artifacts as GitHub Releases assets. [GitHub Releases](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
-- Document the supported versions and a private channel for security reports. Include the bilingual docs, figures, and regression tests in the release commit so the source checkout contains everything referenced by the README.
+Enable private vulnerability reporting on the GitHub repository before publishing and verify the report link in the Security tab. [Security policy](../SECURITY.md) · [GitHub private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/configuring-private-vulnerability-reporting-for-a-repository)

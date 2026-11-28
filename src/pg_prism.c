@@ -52,7 +52,7 @@
 #error pg_prism requires PostgreSQL 18 or 19
 #endif
 
-PG_MODULE_MAGIC_EXT(.name = "pg_prism", .version = "0.1.8");
+PG_MODULE_MAGIC_EXT(.name = "pg_prism", .version = PRISM_RELEASE);
 PG_FUNCTION_INFO_V1(prism_create_mirror);
 PG_FUNCTION_INFO_V1(prism_worker_status);
 PG_FUNCTION_INFO_V1(prism_table_status);

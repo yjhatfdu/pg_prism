@@ -6,7 +6,7 @@
 
 ## 1. 安装并启动 PostgreSQL
 
-参照[安装指南](install.zh.md)，将 pg_prism 和配套的 pg_duckdb 补丁版安装到 PostgreSQL 18 或 19。将 `PG_CONFIG` 指向该安装的 `pg_config`。
+安装 pg_prism 和配套的 pg_duckdb 适配器。预览版安装包对应 PostgreSQL 18.7 和 19.0。将 `PG_CONFIG` 指向目标 PostgreSQL 的 `pg_config`。[安装包](install.zh.md#构建与安装-ci-包) · [从源码构建](install.zh.md)
 
 在 shell 中用当前普通用户启动独立的演示集群。演示使用私有临时目录内的 Unix socket 连接。
 

@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: ['19.0', '18.0']
+        postgres: ['19.0', '18.7']
         platform: [darwin-arm64, linux-amd64, linux-arm64]
         include:
           - platform: darwin-arm64
@@ -28,13 +28,14 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-tags: true
           persist-credentials: false
 
       - name: Install build dependencies on Linux
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y build-essential bison flex liblz4-dev zlib1g-dev pkg-config perl python3
+          sudo apt-get install -y build-essential bison flex liblz4-dev zlib1g-dev pkg-config perl python3 ca-certificates curl bzip2
 
       - name: Install build dependencies on macOS
         if: runner.os == 'macOS'
@@ -46,7 +47,11 @@ jobs:
       - name: Build, stage and test the package
         env:
           PG_VERSION: ${{ matrix.postgres }}
-        run: tools/build-package.sh "$PG_VERSION" "$RUNNER_TEMP/prism-build"
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export MACOSX_DEPLOYMENT_TARGET=15.0
+          fi
+          tools/build-package.sh "$PG_VERSION" "$RUNNER_TEMP/prism-build"
 
       - name: Upload build and test logs
         if: always()

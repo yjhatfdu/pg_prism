@@ -8,7 +8,7 @@ pg_prism 为 PostgreSQL Heap 表维护本地 DuckDB 镜像。PostgreSQL 处理�
 
 ## 安装
 
-源码构建面向 **PostgreSQL 18 和 19**、**DuckDB 2.0.1** 和应用 Prism 适配补丁的 **pg_duckdb 1.2.2**。两模块共用一份 DuckDB 动态库，包中同时包含签名的 Quack 和 httpfs。CI 为 Darwin arm64、Linux amd64 和 Linux arm64 构建包。PostgreSQL 18 需要先设置 `wal_level = logical` 再登记镜像。[安装与平台验证](docs/install.zh.md#平台与-duckdb-发布文件) · [CI 包](docs/install.zh.md#构建与安装-ci-包)
+预览版安装包面向 **PostgreSQL 18.7 和 19.0**、**DuckDB 2.0.1** 和应用 Prism 适配补丁的 **pg_duckdb 1.2.2**。两个模块共用一份私有 DuckDB 动态库，包中同时包含签名的 Quack 和 httpfs。CI 为 Darwin arm64、Linux amd64 和 Linux arm64 构建包。PostgreSQL 18 需要先设置 `wal_level = logical` 再登记镜像。[安装与平台验证](docs/install.zh.md#平台与-duckdb-发布文件) · [CI 包](docs/install.zh.md#构建与安装-ci-包)
 
 ## 快速开始
 
@@ -57,3 +57,7 @@ EXPLAIN (ANALYZE, COSTS OFF) SELECT sum(amount) FROM orders;
 | ClickBench 与 TPC-H 试验性自动选路 | [逐条计时](docs/benchmarks/auto-routing.zh.md) | [Per-query timings](docs/benchmarks/auto-routing.en.md) |
 | 快照初始化性能 | [Scanner 实验](docs/initialization-postgres-experiment.md) | [Scanner experiment](docs/initialization-postgres-experiment.en.md) |
 | 架构与早期实验 | [预研记录](docs/mirror-upstream-notes.md) | [Research notes](docs/mirror-upstream-notes.en.md) |
+
+## 项目
+
+pg_prism 原创代码采用 PostgreSQL License。[许可证](LICENSE) · [第三方许可声明](THIRD_PARTY_NOTICES.md) · [变更记录](CHANGELOG.md) · [安全政策](SECURITY.md)

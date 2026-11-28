@@ -14,10 +14,11 @@ $(error PostgreSQL development files not found. Set PG_CONFIG to a PostgreSQL 18
 endif
 
 PG_PKGLIBDIR := $(shell $(PG_CONFIG) --pkglibdir)
+PRISM_RELEASE := $(shell cat VERSION)
 DUCKDB_INCLUDEDIR ?= $(shell $(PG_CONFIG) --includedir)
 DUCKDB_LIBDIR ?= $(PG_PKGLIBDIR)
 
-PG_CPPFLAGS += -I$(DUCKDB_INCLUDEDIR)
+PG_CPPFLAGS += -I$(DUCKDB_INCLUDEDIR) -DPRISM_RELEASE='"$(PRISM_RELEASE)"'
 
 HOST_OS := $(shell uname -s)
 DUCKDB_RPATH := $(DUCKDB_LIBDIR)
@@ -34,6 +35,7 @@ SHLIB_LINK += -L$(DUCKDB_LIBDIR) -lduckdb -Wl,-rpath,$(DUCKDB_RPATH)
 include $(PGXS)
 
 $(OBJS): src/pg_prism.h
+src/pg_prism.o: VERSION
 src/prism_route.o src/prism_explain.o: src/prism_explain.h
 src/prism_route.o src/prism_cost.o: src/prism_cost.h
 src/prism_numeric.o src/prism_worker.o: src/prism_numeric.h

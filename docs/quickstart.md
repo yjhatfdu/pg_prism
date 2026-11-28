@@ -6,7 +6,7 @@ Create a mirror for a small PostgreSQL Heap table, run an analytical query again
 
 ## 1. Install and start PostgreSQL
 
-[Install](install.md) pg_prism and the matching pg_duckdb adapter into a PostgreSQL 18 or 19 installation. Set `PG_CONFIG` to that installation's `pg_config`.
+Install pg_prism and the matching pg_duckdb adapter. The preview packages target PostgreSQL 18.7 and 19.0. Set `PG_CONFIG` to the target server's `pg_config`. [Install a package](install.md#build-and-install-a-ci-package) · [Build from source](install.md#build-pg_duckdb-with-the-adapter)
 
 Start a disposable cluster from a shell. Run PostgreSQL under your regular account. Authentication for this demo uses a Unix socket inside the private temporary directory.
 
