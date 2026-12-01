@@ -1,5 +1,22 @@
 # Changelog / 变更记录
 
+## 0.1.10 · Hybrid query routing / 混合查询路由
+
+- Push supported fact-table aggregates to DuckDB before joining unmirrored
+  lookup tables or evaluating scalar lookups in PostgreSQL.
+- For reports grouped by a lookup name, aggregate by join key in DuckDB and
+  combine matching names in PostgreSQL. The rewrite preserves exact
+  averages, aggregate filters, HAVING, and left-join NULL groups.
+- Extend pushdown for reporting SQL, including supported percentile
+  aggregates, calendar grouping, case-insensitive matching, and rounded
+  averages in HAVING.
+
+- 支持先在 DuckDB 汇总事实表，再由 PostgreSQL 关联未镜像的字典表或执行标量查找。
+- 按字典名称分组时，DuckDB 先按关联键聚合，PostgreSQL 再合并同名分组，
+  保留精确平均值、聚合过滤、HAVING 和左连接的 NULL 分组语义。
+- 扩展报表 SQL 的下推范围，覆盖支持的百分位聚合、日历分组、不区分大小写的匹配，
+  以及 HAVING 中的平均值舍入。
+
 ## 0.1.9 · Initial release / 首次正式发布
 
 - Register PostgreSQL Heap tables through SQL. Each database worker builds
