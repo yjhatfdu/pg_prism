@@ -51,7 +51,17 @@ FROM (
 JOIN dept_dict d ON d.id = f.dept_id;
 ```
 
-对于直接写成两表 `INNER JOIN` 的报表，当整数、UUID 或确定性排序规则下的文本等值键覆盖字典表主键，且 `GROUP BY` 包含该主键时，Prism 也可以自动生成先聚合再关联的候选。此路径支持 `COUNT(*)`、`COUNT(column)` 和 `bigint`、`numeric` 的 `SUM/AVG`。整个混合计划与原生计划按代价比较。按字典名称分组且可能跨主键合并的查询由 PG 执行。严格镜像模式要求所有来源走镜像。 [混合路由回归](../test/routing.py)
+报表也可以保留原有的两表 `INNER JOIN` 或以镜像表为左侧的 `LEFT JOIN`。整数、UUID 或确定性排序规则下的文本等值键须覆盖字典表主键，包括复合主键。Prism 在 DuckDB 按关联键聚合，PostgreSQL 关联未镜像的字典表，再按 `GROUP BY` 中的字典列合并同名分组。合并时，文本分组列使用确定性排序规则。左连接中未匹配的记录和字典名称为 `NULL` 的记录按 PostgreSQL 规则分组。
+
+```sql
+SELECT d.name, COUNT(*) AS detail_rows, SUM(f.cost) AS total, AVG(f.cost) AS mean
+FROM fee_detail f
+LEFT JOIN dept_dict d ON d.id = f.dept_id
+GROUP BY d.name
+ORDER BY d.name NULLS LAST;
+```
+
+合并支持 `COUNT(*)`、`COUNT(column)` 和 `bigint`、`numeric` 的 `SUM`、`AVG`。`AVG` 由合并后的总和与非空计数按 PostgreSQL 的 `numeric` 除法计算。简单的事实表 `FILTER` 可在 DuckDB 执行，`HAVING` 在合并后执行。跨关联键的 `COUNT(DISTINCT ...)` 保留原生路径。PostgreSQL 比较混合计划与原生计划的估算代价。严格镜像模式要求所有来源走镜像。 [混合路由回归](../test/routing.py)
 
 当标量字典查询与聚合写在同一层时，如果查找位于结果列并且只关联分组键，Prism 可以自动生成先聚合、再在 PG 查字典的候选。查不到记录时返回 `NULL`，查到多行时仍按 PostgreSQL 的标量子查询规则报错。
 

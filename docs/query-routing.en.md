@@ -51,7 +51,17 @@ FROM (
 JOIN dept_dict d ON d.id = f.dept_id;
 ```
 
-Prism can also generate a candidate for a direct two-table `INNER JOIN` when integer, UUID, or deterministic text equality keys cover the lookup table's primary key and `GROUP BY` includes that primary key. The rewrite supports `COUNT(*)`, `COUNT(column)`, and `SUM/AVG` over `bigint` or `numeric`. Prism compares the estimated cost of the resulting plan with the native plan. Groups that may combine multiple lookup keys, such as groups by a display label, use the native plan. Strict mirror mode requires every source to use a mirror. [Hybrid routing regression](../test/routing.py)
+Reports can keep their existing two-table `INNER JOIN` or a `LEFT JOIN` with the mirrored table on the left. Integer, UUID, or deterministic text equality keys must cover the lookup table's primary key, including composite keys. DuckDB aggregates by the join keys. PostgreSQL joins the unmirrored lookup table and combines groups with the same lookup values in `GROUP BY`. Merging text groups requires a deterministic collation. For a left join, unmatched rows and rows with `NULL` lookup names follow PostgreSQL grouping semantics.
+
+```sql
+SELECT d.name, COUNT(*) AS detail_rows, SUM(f.cost) AS total, AVG(f.cost) AS mean
+FROM fee_detail f
+LEFT JOIN dept_dict d ON d.id = f.dept_id
+GROUP BY d.name
+ORDER BY d.name NULLS LAST;
+```
+
+The merge supports `COUNT(*)`, `COUNT(column)`, and `SUM` and `AVG` over `bigint` or `numeric`. PostgreSQL computes `AVG` by dividing the combined sum by the combined non-null count using `numeric` division. DuckDB can evaluate simple fact-table `FILTER` clauses. PostgreSQL evaluates `HAVING` after merging. `COUNT(DISTINCT ...)` across join keys uses the native plan. PostgreSQL compares the estimated costs of the hybrid and native plans. Strict mirror mode requires every source to use a mirror. [Hybrid routing regression](../test/routing.py)
 
 A scalar lookup in the select list can be written at the same level as the aggregate. When the lookup references only grouping keys, Prism can generate a candidate that performs the mirror aggregate before looking up each group in PostgreSQL. An empty lookup returns `NULL`, and a lookup with multiple rows raises the usual PostgreSQL scalar subquery error.
 

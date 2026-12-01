@@ -1890,7 +1890,7 @@ hybrid_alternative(Query *query)
     if (!IsA(linitial(query->jointree->fromlist), JoinExpr))
         return NULL;
     join = linitial_node(JoinExpr, query->jointree->fromlist);
-    if (join->jointype != JOIN_INNER || join->alias || join->usingClause ||
+    if ((join->jointype != JOIN_INNER && join->jointype != JOIN_LEFT) || join->alias || join->usingClause ||
         !IsA(join->larg, RangeTblRef) || !IsA(join->rarg, RangeTblRef))
         return NULL;
     left = castNode(RangeTblRef, join->larg)->rtindex;
@@ -1903,7 +1903,8 @@ hybrid_alternative(Query *query)
         return NULL;
     left_mirror = registered_relation(left_rte);
     right_mirror = registered_relation(right_rte);
-    if (left_mirror == right_mirror)
+    if (left_mirror == right_mirror ||
+        (join->jointype == JOIN_LEFT && (!left_mirror || join->rtindex != 3)))
         return NULL;
     return prism_group_before_join(query, left_mirror ? left : right, left_mirror ? right : left);
 }
