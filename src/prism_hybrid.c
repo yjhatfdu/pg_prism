@@ -1,6 +1,8 @@
 #include "postgres.h"
 
 #include "access/sysattr.h"
+#include "access/transam.h"
+#include "catalog/pg_aggregate.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_inherits.h"
@@ -19,11 +21,23 @@
 #include "pg_prism.h"
 
 static bool
+relation_var_at_join(Node *node, Index rti, Index nullable_join)
+{
+    Var *var;
+
+    if (!node || !IsA(node, Var))
+        return false;
+    var = castNode(Var, node);
+    return var->varno == rti && var->varlevelsup == 0 && var->varattno > 0 &&
+        (bms_is_empty(var->varnullingrels) ||
+         (nullable_join && bms_membership(var->varnullingrels) == BMS_SINGLETON &&
+          bms_is_member(nullable_join, var->varnullingrels)));
+}
+
+static bool
 relation_var(Node *node, Index rti)
 {
-    return node && IsA(node, Var) && castNode(Var, node)->varno == rti &&
-        castNode(Var, node)->varlevelsup == 0 && castNode(Var, node)->varattno > 0 &&
-        bms_is_empty(castNode(Var, node)->varnullingrels);
+    return relation_var_at_join(node, rti, 0);
 }
 
 static RangeTblRef *
@@ -203,19 +217,60 @@ prism_group_before_scalar_lookup(Query *query, Index fact_rti)
 }
 
 static bool
-partition_filters(Query *query, Index fact_rti, Index dictionary_rti,
+unsafe_fact_filter(Node *node, void *context)
+{
+    Index fact_rti = *(Index *) context;
+
+    if (!node)
+        return false;
+    switch (nodeTag(node))
+    {
+        case T_Var:
+            return !relation_var(node, fact_rti);
+        case T_Const:
+        case T_Param:
+            return false;
+        case T_OpExpr:
+        {
+            OpExpr *op = castNode(OpExpr, node);
+            char *name = op->opno < FirstNormalObjectId ? get_opname(op->opno) : NULL;
+
+            /* A predicate evaluated before the join also sees unmatched facts. */
+            if (!name || op->opresulttype != BOOLOID ||
+                (strcmp(name, "=") && strcmp(name, "<>") && strcmp(name, "<") &&
+                 strcmp(name, "<=") && strcmp(name, ">") && strcmp(name, ">=")))
+                return true;
+            break;
+        }
+        case T_BoolExpr:
+        case T_BooleanTest:
+        case T_NullTest:
+        case T_RelabelType:
+            break;
+        default:
+            return true;
+    }
+    return expression_tree_walker(node, unsafe_fact_filter, context);
+}
+
+static bool
+partition_filters(Query *query, Index fact_rti, Index dictionary_rti, Index nullable_join, bool merge_groups,
                   List **fact_filters, List **dictionary_filters)
 {
     foreach_ptr(Node, clause, make_ands_implicit((Expr *) query->jointree->quals))
     {
         Bitmapset *relations = pull_varnos(NULL, clause);
 
+        if (nullable_join)
+            relations = bms_del_member(relations, nullable_join);
         if (contain_volatile_functions(clause) || bms_num_members(relations) > 1)
             return false;
         if (bms_is_member(fact_rti, relations))
         {
             Node *copy = copyObject(clause);
 
+            if (merge_groups && unsafe_fact_filter(clause, &fact_rti))
+                return false;
             ChangeVarNodes(copy, fact_rti, 1, 0);
             *fact_filters = lappend(*fact_filters, copy);
         }
@@ -227,8 +282,8 @@ partition_filters(Query *query, Index fact_rti, Index dictionary_rti,
     return true;
 }
 
-static bool
-grouped_by_primary_key(Query *query, Index dictionary_rti, Bitmapset *primary_key)
+static Bitmapset *
+dictionary_grouping_keys(Query *query, Index dictionary_rti, Index nullable_join, bool *deterministic)
 {
     Bitmapset *grouping_keys = NULL;
 
@@ -239,15 +294,17 @@ grouped_by_primary_key(Query *query, Index dictionary_rti, Bitmapset *primary_ke
         Oid equals;
 
         key = flatten_group_exprs(NULL, query, key);
-        if (!relation_var(key, dictionary_rti))
-            return false;
+        if (!relation_var_at_join(key, dictionary_rti, nullable_join))
+            return NULL;
         var = castNode(Var, key);
         get_sort_group_operators(var->vartype, false, true, false, NULL, &equals, NULL, NULL);
         if (equals != group->eqop)
-            return false;
+            return NULL;
+        if (OidIsValid(var->varcollid) && !get_collation_isdeterministic(var->varcollid))
+            *deterministic = false;
         grouping_keys = bms_add_member(grouping_keys, var->varattno - FirstLowInvalidHeapAttributeNumber);
     }
-    return bms_is_subset(primary_key, grouping_keys);
+    return grouping_keys;
 }
 
 static Node *
@@ -340,9 +397,10 @@ add_join_keys(Query *inner, List **names, List **outer_quals, Node *quals,
 }
 
 static bool
-fact_aggregate(Aggref *agg, Index fact_rti)
+fact_aggregate(Aggref *agg, Index fact_rti, bool merge_groups)
 {
-    if (agg->agglevelsup || agg->aggdistinct || agg->aggorder || agg->aggfilter || agg->aggdirectargs)
+    if (agg->agglevelsup || agg->aggdistinct || agg->aggorder || agg->aggdirectargs ||
+        (agg->aggfilter && (!merge_groups || unsafe_fact_filter((Node *) agg->aggfilter, &fact_rti))))
         return false;
     if (agg->aggfnoid == F_COUNT_)
         return agg->aggstar && !agg->args;
@@ -361,7 +419,7 @@ rewrite_projection(Query *outer, Query *inner, List **names, Index fact_rti, Ind
 
         if (relation_var(expr, dictionary_rti))
             entry->expr = (Expr *) expr;
-        else if (IsA(expr, Aggref) && fact_aggregate(castNode(Aggref, expr), fact_rti))
+        else if (IsA(expr, Aggref) && fact_aggregate(castNode(Aggref, expr), fact_rti, false))
         {
             Aggref *agg = copyObject(castNode(Aggref, expr));
 
@@ -377,10 +435,137 @@ rewrite_projection(Query *outer, Query *inner, List **names, Index fact_rti, Ind
     return inner->hasAggs;
 }
 
+typedef struct GroupMerge
+{
+    Query *inner;
+    List **names;
+    Index fact_rti;
+    Index dictionary_rti;
+    Index nullable_join;
+    bool valid;
+} GroupMerge;
+
+static Var *
+project_partial(GroupMerge *merge, Aggref *agg, Oid function, Oid type)
+{
+    Aggref *partial = copyObject(agg);
+    int position;
+
+    partial->aggfnoid = function;
+    partial->aggtype = type;
+    partial->aggtranstype = InvalidOid;
+    ChangeVarNodes((Node *) partial, merge->fact_rti, 1, 0);
+    foreach_node(TargetEntry, entry, merge->inner->targetList)
+        if (equal(entry->expr, partial))
+            return makeVar(merge->fact_rti, entry->resno, type, -1, InvalidOid, 0);
+
+    append_projection(merge->inner, merge->names, (Expr *) partial);
+    merge->inner->hasAggs = true;
+    position = list_length(merge->inner->targetList);
+    return makeVar(merge->fact_rti, position, type, -1, InvalidOid, 0);
+}
+
+static Expr *
+sum_partial(Var *value)
+{
+    Aggref *sum = makeNode(Aggref);
+
+    sum->aggfnoid = value->vartype == INT8OID ? F_SUM_INT8 : F_SUM_NUMERIC;
+    sum->aggtype = NUMERICOID;
+    sum->aggargtypes = list_make1_oid(value->vartype);
+    sum->args = list_make1(makeTargetEntry((Expr *) value, 1, NULL, false));
+    sum->aggkind = AGGKIND_NORMAL;
+    sum->aggno = -1;
+    sum->aggtransno = -1;
+    sum->location = -1;
+    return (Expr *) sum;
+}
+
+static Node *
+merge_group_expr(Node *node, void *context)
+{
+    GroupMerge *merge = context;
+
+    if (!node || !merge->valid)
+        return node;
+    if (IsA(node, Aggref))
+    {
+        Aggref *agg = castNode(Aggref, node);
+        Expr *sum;
+
+        if (!fact_aggregate(agg, merge->fact_rti, true))
+        {
+            merge->valid = false;
+            return node;
+        }
+        if (agg->aggfnoid == F_AVG_INT8 || agg->aggfnoid == F_AVG_NUMERIC)
+        {
+            Oid sum_fn = agg->aggfnoid == F_AVG_INT8 ? F_SUM_INT8 : F_SUM_NUMERIC;
+            Expr *count = sum_partial(project_partial(merge, agg, F_COUNT_ANY, INT8OID));
+
+            sum = sum_partial(project_partial(merge, agg, sum_fn, NUMERICOID));
+            /* AVG uses numeric division on the total sum and nonnull count.
+             * A zero count has a NULL sum, so the strict division returns NULL. */
+            return (Node *) makeFuncExpr(F_NUMERIC_DIV, NUMERICOID, list_make2(sum, count),
+                                         InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+        }
+
+        sum = sum_partial(project_partial(merge, agg, agg->aggfnoid, agg->aggtype));
+        if (agg->aggtype == INT8OID)
+            return (Node *) makeFuncExpr(F_INT8_NUMERIC, INT8OID, list_make1(sum),
+                                         InvalidOid, InvalidOid, COERCE_EXPLICIT_CAST);
+        return (Node *) sum;
+    }
+    if (IsA(node, Var))
+    {
+        if (!relation_var_at_join(node, merge->dictionary_rti, merge->nullable_join))
+            merge->valid = false;
+        return node;
+    }
+    return expression_tree_mutator(node, merge_group_expr, context);
+}
+
+static bool
+rewrite_merged_projection(Query *outer, Query *inner, List **names, Index fact_rti, Index dictionary_rti,
+                          Index nullable_join)
+{
+    GroupMerge merge = {.inner = inner, .names = names, .fact_rti = fact_rti,
+                        .dictionary_rti = dictionary_rti, .nullable_join = nullable_join, .valid = true};
+
+    foreach_node(TargetEntry, entry, outer->targetList)
+        entry->expr = (Expr *) merge_group_expr(flatten_group_exprs(NULL, outer, (Node *) entry->expr), &merge);
+    outer->havingQual = merge_group_expr(flatten_group_exprs(NULL, outer, outer->havingQual), &merge);
+    return merge.valid && inner->hasAggs;
+}
+
+static RangeTblEntry *
+left_join_rte(Query *query, Index join_rti, Index fact_rti, List *targetlist, List *names)
+{
+    RangeTblEntry *rte = copyObject(rt_fetch(join_rti, query->rtable));
+    int old_fact_columns = list_length(rte->joinleftcols);
+    List *dictionary_vars = list_copy_tail(rte->joinaliasvars, old_fact_columns);
+    List *dictionary_names = list_copy_tail(rte->eref->colnames, old_fact_columns);
+
+    /* Preserve the right side's original nulling references. Replace the
+     * fact side's old Heap columns with the new aggregate subquery columns. */
+    rte->joinleftcols = NIL;
+    rte->joinaliasvars = NIL;
+    foreach_node(TargetEntry, entry, targetlist)
+    {
+        Node *expr = (Node *) entry->expr;
+        Var *value = makeVar(fact_rti, entry->resno, exprType(expr), exprTypmod(expr), exprCollation(expr), 0);
+
+        rte->joinleftcols = lappend_int(rte->joinleftcols, entry->resno);
+        rte->joinaliasvars = lappend(rte->joinaliasvars, value);
+    }
+    rte->joinaliasvars = list_concat(rte->joinaliasvars, dictionary_vars);
+    rte->eref->colnames = list_concat(list_copy(names), dictionary_names);
+    return rte;
+}
+
 /*
- * Each dictionary row matches at most one aggregate group. The original
- * grouping includes the dictionary's primary key, so its aggregate values
- * are final at the fact-table join keys. Keep the dimension in PostgreSQL.
+ * Each dictionary row matches at most one aggregate group. If the report
+ * groups across dictionary keys, combine the partial aggregates in PostgreSQL.
  */
 Query *
 prism_group_before_join(Query *query, Index fact_rti, Index dictionary_rti)
@@ -389,6 +574,10 @@ prism_group_before_join(Query *query, Index fact_rti, Index dictionary_rti)
     RangeTblEntry *dictionary = rt_fetch(dictionary_rti, query->rtable);
     JoinExpr *join = linitial_node(JoinExpr, query->jointree->fromlist);
     Bitmapset *primary_key;
+    Bitmapset *grouping_keys;
+    Index nullable_join = join->jointype == JOIN_LEFT ? join->rtindex : 0;
+    bool deterministic = true;
+    bool merge_groups;
     Oid constraint;
     Query *inner;
     Query *outer;
@@ -396,8 +585,9 @@ prism_group_before_join(Query *query, Index fact_rti, Index dictionary_rti)
     List *names = NIL;
     List *fact_filters = NIL;
     List *outer_quals = NIL;
+    List *join_quals = NIL;
 
-    if (!query->hasAggs || !query->groupClause || query->groupingSets || query->havingQual ||
+    if (!query->hasAggs || !query->groupClause || query->groupingSets ||
         query->cteList || query->hasSubLinks || query->hasRowSecurity || query->hasWindowFuncs ||
         query->hasTargetSRFs || query->distinctClause || query->setOperations ||
         !fact->perminfoindex || !dictionary->perminfoindex ||
@@ -406,8 +596,15 @@ prism_group_before_join(Query *query, Index fact_rti, Index dictionary_rti)
         (dictionary->inh && has_subclass(dictionary->relid)))
         return NULL;
     primary_key = get_primary_key_attnos(dictionary->relid, false, &constraint);
-    if (!primary_key || !grouped_by_primary_key(query, dictionary_rti, primary_key) ||
-        !partition_filters(query, fact_rti, dictionary_rti, &fact_filters, &outer_quals))
+    grouping_keys = dictionary_grouping_keys(query, dictionary_rti, nullable_join, &deterministic);
+    if (!primary_key || !grouping_keys)
+        return NULL;
+    merge_groups = nullable_join || !bms_is_subset(primary_key, grouping_keys);
+    /* A nondeterministic collation can choose different label spellings
+     * when a group contains rows from multiple dictionary keys. */
+    if ((merge_groups ? !deterministic : query->havingQual != NULL) ||
+        !partition_filters(query, fact_rti, dictionary_rti, nullable_join, merge_groups,
+                           &fact_filters, &outer_quals))
         return NULL;
 
     inner = makeNode(Query);
@@ -418,18 +615,21 @@ prism_group_before_join(Query *query, Index fact_rti, Index dictionary_rti)
     fact = copyObject(fact);
     fact->perminfoindex = 1;
     inner->rtable = list_make1(fact);
-    if (!add_join_keys(inner, &names, &outer_quals, join->quals, fact_rti, dictionary_rti, primary_key))
+    if (!add_join_keys(inner, &names, &join_quals, join->quals, fact_rti, dictionary_rti, primary_key))
         return NULL;
 
     outer = copyObject(query);
-    if (!rewrite_projection(outer, inner, &names, fact_rti, dictionary_rti))
+    if (merge_groups ?
+        !rewrite_merged_projection(outer, inner, &names, fact_rti, dictionary_rti, nullable_join) :
+        !rewrite_projection(outer, inner, &names, fact_rti, dictionary_rti))
         return NULL;
-    outer->hasAggs = false;
+    outer->hasAggs = merge_groups;
     outer->hasGroupRTE = false;
-    outer->groupClause = NIL;
-    outer->groupDistinct = false;
-    outer->jointree = makeFromExpr(list_make2(range_ref(1), range_ref(2)),
-                                   (Node *) make_ands_explicit(outer_quals));
+    if (!merge_groups)
+    {
+        outer->groupClause = NIL;
+        outer->groupDistinct = false;
+    }
     outer->constraintDeps = list_append_unique_oid(outer->constraintDeps, constraint);
     outer->rteperminfos = list_make1(copyObject(getRTEPermissionInfo(query->rteperminfos, dictionary)));
     dictionary = copyObject(dictionary);
@@ -437,5 +637,17 @@ prism_group_before_join(Query *query, Index fact_rti, Index dictionary_rti)
 
     subquery = aggregate_rte(inner, fact->eref->aliasname, names);
     outer->rtable = fact_rti == 1 ? list_make2(subquery, dictionary) : list_make2(dictionary, subquery);
+    if (nullable_join)
+    {
+        JoinExpr *left_join = copyObject(join);
+
+        left_join->quals = (Node *) make_ands_explicit(join_quals);
+        outer->jointree = makeFromExpr(list_make1(left_join), (Node *) make_ands_explicit(outer_quals));
+        outer->rtable = lappend(outer->rtable, left_join_rte(query, nullable_join, fact_rti,
+                                                          inner->targetList, names));
+    }
+    else
+        outer->jointree = makeFromExpr(list_make2(range_ref(1), range_ref(2)),
+                                      (Node *) make_ands_explicit(list_concat(outer_quals, join_quals)));
     return outer;
 }

@@ -337,9 +337,56 @@ def route_test(node):
         assert_remote(auto_plan, "GROUP BY", "struct_pack(", "WHERE")
         assert "heap_only" in auto_plan, auto_plan
         assert node.pg(unavailable + auto_hybrid) == node.pg(auto_hybrid)
-        merge_needed = ("SELECT h.flag,count(*) FROM sales s JOIN heap_only h ON h.id=s.customer "
-                        "GROUP BY h.flag ORDER BY h.flag")
-        assert "PrismMirrorScan" not in node.pg(hybrid_mode + EXPLAIN + merge_needed)
+        node.pg("CREATE TABLE dept_names(id integer PRIMARY KEY, name text, enabled bool); "
+                "INSERT INTO dept_names VALUES (0,'Disabled',false),(1,'Shared',true),"
+                "(2,NULL,true),(3,'Shared',true),(99,'No facts',true);")
+        name_rollup = (
+            "SELECT d.name,count(*),count(s.amount),sum(s.amount),avg(s.amount),"
+            "sum(s.amount) FILTER (WHERE s.active),avg(s.amount) FILTER (WHERE s.active),"
+            "count(*) FILTER (WHERE s.id<0) FROM sales s JOIN dept_names d ON d.id=s.customer "
+            "WHERE d.enabled AND s.id>0 GROUP BY d.name ORDER BY d.name NULLS LAST"
+        )
+        name_native = node.pg(name_rollup)
+        assert name_native == "Shared|3|3|42|14.0000000000000000|35|17.5000000000000000|0\n|1|0|||||0"
+        assert node.pg(hybrid_mode + name_rollup) == name_native
+        assert describe(hybrid_mode, name_rollup) == describe("SET prism.enabled=off", name_rollup)
+        name_plan = node.pg(hybrid_mode + EXPLAIN + name_rollup)
+        assert_remote(name_plan, "GROUP BY", "count(", "sum(", "FILTER")
+        assert "Group Key: d.name" in name_plan and "Join" in name_plan, name_plan
+        name_having = name_rollup.replace("GROUP BY d.name", "GROUP BY d.name HAVING sum(s.amount)>40")
+        assert node.pg(hybrid_mode + name_having) == node.pg(name_having) == name_native.splitlines()[0]
+        assert_remote(node.pg(hybrid_mode + EXPLAIN + name_having), "GROUP BY")
+        assert node.pg(unavailable + name_rollup) == name_native
+        reject("\\set VERBOSITY verbose\nSET prism.require_mirror=on; " + name_rollup, "55000")
+        left_rollup = name_rollup.replace("JOIN dept_names", "LEFT JOIN dept_names").replace(
+            "WHERE d.enabled AND s.id>0", "WHERE s.id>0"
+        )
+        left_native = node.pg(left_rollup)
+        assert left_native == "Shared|3|3|42|14.0000000000000000|35|17.5000000000000000|0\n|2|1|9|9.0000000000000000|||0"
+        assert node.pg(hybrid_mode + left_rollup) == left_native
+        left_plan = node.pg(hybrid_mode + EXPLAIN + left_rollup)
+        assert_remote(left_plan, "GROUP BY", "sum(")
+        assert "Left Join" in left_plan or "Right Join" in left_plan, left_plan
+        left_null_names = left_rollup.replace("WHERE s.id>0", "WHERE s.id>0 AND d.name IS NULL")
+        assert node.pg(hybrid_mode + left_null_names) == left_native.splitlines()[-1]
+        assert_remote(node.pg(hybrid_mode + EXPLAIN + left_null_names), "GROUP BY")
+        decimal_rollup = (
+            "SELECT d.name,sum(f.cost) AS total,avg(f.cost) AS mean,round(avg(f.cost),2) "
+            "FROM dept_names d JOIN percentile_fees f ON d.id=f.dept "
+            "WHERE d.enabled GROUP BY d.name HAVING avg(f.cost)>0 ORDER BY mean,d.name"
+        )
+        assert node.pg(hybrid_mode + decimal_rollup) == node.pg(decimal_rollup)
+        decimal_plan = node.pg(hybrid_mode + EXPLAIN + decimal_rollup)
+        assert_remote(decimal_plan, "GROUP BY", "sum(", "count(")
+        assert "Group Key: d.name" in decimal_plan, decimal_plan
+        distinct_rollup = ("SELECT d.name,count(DISTINCT s.active) FROM sales s "
+                           "JOIN dept_names d ON d.id=s.customer GROUP BY d.name")
+        assert "PrismMirrorScan" not in node.pg(hybrid_mode + EXPLAIN + distinct_rollup)
+        unsafe_filter = ("SELECT d.name,count(*) FILTER (WHERE 1/(s.id-5)>0) FROM sales s "
+                         "JOIN dept_names d ON d.id=s.customer GROUP BY d.name ORDER BY d.name")
+        assert node.pg(hybrid_mode + unsafe_filter) == node.pg(unsafe_filter)
+        assert "PrismMirrorScan" not in node.pg(hybrid_mode + EXPLAIN + unsafe_filter)
+        print("PASS: dictionary name groups with INNER and LEFT JOIN, exact AVG, FILTER and HAVING", flush=True)
         hybrid_cache = ("SET plan_cache_mode=force_generic_plan; PREPARE dept_report AS "
                         + auto_hybrid.replace("GROUP BY h.id", "GROUP BY h.id,h.flag") + "; ")
         replanned = node.pg(hybrid_mode + hybrid_cache
