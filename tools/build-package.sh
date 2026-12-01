@@ -75,7 +75,7 @@ pg_source=$work/postgresql-$pg_version
 
 cp "$repo/Makefile" "$repo/pg_prism.control" "$repo/VERSION" "$work/prism/"
 mkdir "$work/prism/src" "$work/prism/tools" "$work/prism/patches"
-cp "$repo"/src/*.c "$repo"/src/*.h "$work/prism/src/"
+cp "$repo"/src/*.c "$repo"/src/*.cpp "$repo"/src/*.h "$work/prism/src/"
 cp "$repo/tools/dependencies.sh" "$work/prism/tools/"
 cp "$repo/patches/pg_duckdb-prism-executor.patch" "$work/prism/patches/"
 cp -R "$repo/sql" "$work/prism/"

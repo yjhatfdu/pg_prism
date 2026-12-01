@@ -1,5 +1,10 @@
 #include "postgres.h"
 
+#ifdef USE_ICU
+#include <unicode/ucasemap.h>
+#include <unicode/uloc.h>
+#endif
+
 #include <sys/stat.h>
 
 #include "access/table.h"
@@ -14,6 +19,7 @@
 #include "catalog/pg_type_d.h"
 #include "commands/extension.h"
 #include "common/hashfn.h"
+#include "common/int.h"
 #include "executor/spi.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
@@ -42,6 +48,7 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
+#include "utils/timestamp.h"
 #include "utils/uuid.h"
 #include "utils/wait_classes.h"
 #include "varatt.h"
@@ -49,6 +56,7 @@
 #include "duckdb.h"
 #include "pg_prism.h"
 #include "prism_numeric.h"
+#include "prism_percentile.h"
 
 #define PRISM_BATCH_RECORDS 4096
 #define PRISM_MAX_PENDING_ROWS 1000000
@@ -262,6 +270,7 @@ reload_worker_config(void)
         return;
     ConfigReloadPending = false;
     ProcessConfigFile(PGC_SIGHUP);
+    prism_set_percentile_budget(prism_percentile_memory_mb);
     if (prism_duckdb_threads == applied_duckdb_threads)
         return;
 
@@ -365,6 +374,197 @@ close_worker(int code, Datum arg)
         duckdb_close(&mirror_db);
 }
 
+/* DuckDB executes this function on its own threads. Keep the calculation
+ * independent of PostgreSQL memory contexts and error reporting. */
+static void
+mirror_date_bin(duckdb_function_info info, duckdb_data_chunk input, duckdb_vector output)
+{
+    duckdb_vector source = duckdb_data_chunk_get_vector(input, 0);
+    duckdb_vector stride = duckdb_data_chunk_get_vector(input, 1);
+    duckdb_vector origin = duckdb_data_chunk_get_vector(input, 2);
+    const duckdb_timestamp *timestamps = duckdb_vector_get_data(source);
+    const int64 *strides = duckdb_vector_get_data(stride);
+    const duckdb_timestamp *origins = duckdb_vector_get_data(origin);
+    uint64 *source_valid = duckdb_vector_get_validity(source);
+    uint64 *stride_valid = duckdb_vector_get_validity(stride);
+    uint64 *origin_valid = duckdb_vector_get_validity(origin);
+    duckdb_timestamp *results = duckdb_vector_get_data(output);
+    idx_t rows = duckdb_data_chunk_get_size(input);
+    uint64 *result_valid;
+
+    duckdb_vector_ensure_validity_writable(output);
+    result_valid = duckdb_vector_get_validity(output);
+    for (idx_t i = 0; i < rows; i++)
+    {
+        int64 difference;
+        int64 remainder;
+
+        if ((source_valid && !duckdb_validity_row_is_valid(source_valid, i)) ||
+            (stride_valid && !duckdb_validity_row_is_valid(stride_valid, i)) ||
+            (origin_valid && !duckdb_validity_row_is_valid(origin_valid, i)))
+        {
+            duckdb_validity_set_row_invalid(result_valid, i);
+            continue;
+        }
+        duckdb_validity_set_row_valid(result_valid, i);
+        results[i] = timestamps[i];
+        if (!duckdb_is_finite_timestamp(timestamps[i]))
+            continue;
+        if (strides[i] <= 0 || !duckdb_is_finite_timestamp(origins[i]) ||
+            pg_sub_s64_overflow(timestamps[i].micros, origins[i].micros, &difference))
+        {
+            duckdb_scalar_function_set_error(info, "PostgreSQL date_bin interval out of range");
+            return;
+        }
+        remainder = difference % strides[i];
+        results[i].micros -= remainder;
+        if (remainder < 0 &&
+            (pg_sub_s64_overflow(results[i].micros, strides[i], &results[i].micros) ||
+             results[i].micros < MIN_TIMESTAMP + USECS_PER_DAY * (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE)))
+        {
+            duckdb_scalar_function_set_error(info, "PostgreSQL date_bin timestamp out of range");
+            return;
+        }
+    }
+}
+
+static void
+register_date_bin(duckdb_type type)
+{
+    duckdb_scalar_function function = duckdb_create_scalar_function();
+    duckdb_logical_type timestamp = duckdb_create_logical_type(type);
+    duckdb_logical_type bigint = duckdb_create_logical_type(DUCKDB_TYPE_BIGINT);
+    duckdb_state state;
+
+    duckdb_scalar_function_set_name(function, type == DUCKDB_TYPE_TIMESTAMP ?
+                                    "prism_pg_date_bin" : "prism_pg_date_bin_tz");
+    duckdb_scalar_function_add_parameter(function, timestamp);
+    duckdb_scalar_function_add_parameter(function, bigint);
+    duckdb_scalar_function_add_parameter(function, timestamp);
+    duckdb_scalar_function_set_return_type(function, timestamp);
+    duckdb_scalar_function_set_function(function, mirror_date_bin);
+    state = duckdb_register_scalar_function(mirror_writer, function);
+    duckdb_destroy_logical_type(&timestamp);
+    duckdb_destroy_logical_type(&bigint);
+    duckdb_destroy_scalar_function(&function);
+    if (state == DuckDBError)
+        elog(ERROR, "could not register the pg_prism date bin function");
+}
+
+#ifdef USE_ICU
+/* PostgreSQL and the worker use the same ICU library. Keep a separate case
+ * map and buffer per callback, with no PostgreSQL allocation on Duck threads. */
+static void
+mirror_icu_lower(duckdb_function_info info, duckdb_data_chunk input, duckdb_vector output)
+{
+    duckdb_vector strings = duckdb_data_chunk_get_vector(input, 0);
+    duckdb_vector locales = duckdb_data_chunk_get_vector(input, 1);
+    duckdb_string_t *values = duckdb_vector_get_data(strings);
+    duckdb_string_t *names = duckdb_vector_get_data(locales);
+    uint64 *string_valid = duckdb_vector_get_validity(strings);
+    uint64 *locale_valid = duckdb_vector_get_validity(locales);
+    uint64 *output_valid;
+    idx_t rows = duckdb_data_chunk_get_size(input);
+    UCaseMap *mapping = NULL;
+    char name[ULOC_FULLNAME_CAPACITY];
+    char local[256];
+    char *buffer = local;
+    int32 size = sizeof(local);
+    const char *error = NULL;
+
+    duckdb_vector_ensure_validity_writable(output);
+    output_valid = duckdb_vector_get_validity(output);
+    for (idx_t i = 0; i < rows; ++i)
+    {
+        UErrorCode status = U_ZERO_ERROR;
+        uint32 length;
+        int32 written;
+        const char *value;
+
+        if ((string_valid && !duckdb_validity_row_is_valid(string_valid, i)) ||
+            (locale_valid && !duckdb_validity_row_is_valid(locale_valid, i)))
+        {
+            duckdb_validity_set_row_invalid(output_valid, i);
+            continue;
+        }
+        if (!mapping)
+        {
+            /* The deparser supplies one constant locale per expression. */
+            length = duckdb_string_t_length(names[i]);
+            if (length >= sizeof(name))
+            {
+                error = "pg_prism ICU locale is too long";
+                break;
+            }
+            memcpy(name, duckdb_string_t_data(&names[i]), length);
+            name[length] = '\0';
+            mapping = ucasemap_open(name, 0, &status);
+            if (U_FAILURE(status))
+            {
+                error = "could not initialize pg_prism ICU case mapping";
+                break;
+            }
+        }
+        length = duckdb_string_t_length(values[i]);
+        if (length > PG_INT32_MAX)
+        {
+            error = "pg_prism ICU input is too long";
+            break;
+        }
+        value = duckdb_string_t_data(&values[i]);
+        written = ucasemap_utf8ToLower(mapping, buffer, size, value, length, &status);
+        if (status == U_BUFFER_OVERFLOW_ERROR)
+        {
+            char *larger = malloc(written);
+
+            if (!larger)
+            {
+                error = "could not allocate pg_prism ICU case mapping buffer";
+                break;
+            }
+            if (buffer != local)
+                free(buffer);
+            buffer = larger;
+            size = written;
+            status = U_ZERO_ERROR;
+            written = ucasemap_utf8ToLower(mapping, buffer, size, value, length, &status);
+        }
+        if (U_FAILURE(status))
+        {
+            error = "pg_prism ICU case mapping failed";
+            break;
+        }
+        duckdb_validity_set_row_valid(output_valid, i);
+        duckdb_vector_assign_string_element_len(output, i, buffer, written);
+    }
+    if (mapping)
+        ucasemap_close(mapping);
+    if (buffer != local)
+        free(buffer);
+    if (error)
+        duckdb_scalar_function_set_error(info, error);
+}
+
+static void
+register_icu_lower(void)
+{
+    duckdb_scalar_function function = duckdb_create_scalar_function();
+    duckdb_logical_type text = duckdb_create_logical_type(DUCKDB_TYPE_VARCHAR);
+    duckdb_state state;
+
+    duckdb_scalar_function_set_name(function, "prism_pg_icu_lower");
+    duckdb_scalar_function_add_parameter(function, text);
+    duckdb_scalar_function_add_parameter(function, text);
+    duckdb_scalar_function_set_return_type(function, text);
+    duckdb_scalar_function_set_function(function, mirror_icu_lower);
+    state = duckdb_register_scalar_function(mirror_writer, function);
+    duckdb_destroy_logical_type(&text);
+    duckdb_destroy_scalar_function(&function);
+    if (state == DuckDBError)
+        elog(ERROR, "could not register pg_prism ICU case mapping");
+}
+#endif
+
 static void
 open_mirror(void)
 {
@@ -419,6 +619,14 @@ open_mirror(void)
     if (duckdb_connect(mirror_db, &mirror_writer) == DuckDBError)
         ereport(ERROR, (errmsg("could not connect pg_prism writer")));
     prism_register_numeric_average(mirror_writer);
+    prism_set_percentile_budget(prism_percentile_memory_mb);
+    if (!prism_register_percentiles(mirror_writer))
+        elog(ERROR, "could not register pg_prism percentile aggregates");
+    register_date_bin(DUCKDB_TYPE_TIMESTAMP);
+    register_date_bin(DUCKDB_TYPE_TIMESTAMP_TZ);
+#ifdef USE_ICU
+    register_icu_lower();
+#endif
     report_duckdb_threads();
 }
 

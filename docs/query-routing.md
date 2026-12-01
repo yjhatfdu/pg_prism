@@ -37,6 +37,24 @@ EXPLAIN SELECT sum(amount) FROM orders;
 
 估算在本地完成。常规规划和成本比较无需向 Quack 发送 `EXPLAIN`。PG 自身缓存预备语句计划，custom plan 可以按实际参数选择不同路径。首次镜像访问和会话成本配置变化会使现有计划重新规划。显式 `EXPLAIN` 仍可取回 DuckDB 算子树。 [选路回归](../test/cost_routing.py)
 
+### 镜像聚合与 PG 字典表关联（试验性）
+
+在开启 `prism.enabled` 的报表会话中，PG 可以让一个独立的单表分组子查询走镜像，再执行外层 JOIN。PG 保留原生子查询计划，并比较包括聚合结果传输在内的代价。镜像分组结果可供外层 JOIN 重扫。镜像在首行返回前不可用时，可以由原生子查询提供结果。
+
+```sql
+SELECT d.id, d.name, f.total
+FROM (
+    SELECT dept_id, SUM(cost) AS total
+    FROM fee_detail
+    GROUP BY dept_id
+) f
+JOIN dept_dict d ON d.id = f.dept_id;
+```
+
+对于直接写成两表 `INNER JOIN` 的报表，当整数、UUID 或确定性排序规则下的文本等值键覆盖字典表主键，且 `GROUP BY` 包含该主键时，Prism 也可以自动生成先聚合再关联的候选。此路径支持 `COUNT(*)`、`COUNT(column)` 和 `bigint`、`numeric` 的 `SUM/AVG`。整个混合计划与原生计划按代价比较。按字典名称分组且可能跨主键合并的查询由 PG 执行。严格镜像模式要求所有来源走镜像。 [混合路由回归](../test/routing.py)
+
+当标量字典查询与聚合写在同一层时，如果查找位于结果列并且只关联分组键，Prism 可以自动生成先聚合、再在 PG 查字典的候选。查不到记录时返回 `NULL`，查到多行时仍按 PostgreSQL 的标量子查询规则报错。
+
 ### 驱动绑定参数
 
 用驱动的绑定参数 API 传值。SQL `PREPARE/EXECUTE`、驱动的扩展查询协议以及 PostgreSQL 的 generic/custom plan 都走同一路径。参数按每次执行的绑定值转换。已验证的类型包括布尔、整数、`numeric`、`text`、`varchar` 和 UUID。绑定值仍需符合表达式下推规则。
@@ -80,21 +98,35 @@ EXPLAIN (ANALYZE, FORMAT JSON) SELECT sum(amount) FROM orders WHERE id >= 10;
 
 ## pg_duckdb 衔接
 
-Prism 校验已绑定的查询树、各层表是否可读镜像及已知的跨引擎语义差异。只读候选复用 pg_duckdb 的语句检查和 `pgduckdb_get_querydef()`。兼容的 PostgreSQL 内置函数、算术、聚合和窗口表达式由同一个转换器生成 SQL，再由 DuckDB 实际绑定。绑定失败或返回类型不兼容时，按执行模式回退或报错。依赖 PG 会话状态的函数和用户定义的函数留在 PostgreSQL。
+Prism 校验已绑定的查询树、各层表是否可读镜像及已知的跨引擎语义差异。只读候选复用 pg_duckdb 的语句检查和 `pgduckdb_get_querydef()`。兼容的 PostgreSQL 内置函数、算术、聚合和窗口表达式由同一个转换器生成 SQL，再由 DuckDB 实际绑定。绑定失败或返回类型不兼容时，按执行模式回退或报错。用户定义的函数和无法映射会话语义的函数由 PostgreSQL 执行。
 
 生成镜像 SQL 时，衔接补丁按表 OID 写成 `prism_mirror.r_<oid>`，CTE、子查询和别名遵循上游转换器的作用域规则。PG 的原生计划保留原表和列的权限、依赖和回退路径。执行时，Prism 检查所有相关镜像的结构、文件标识、构建状态及 WAL 位置。
 
 衔接补丁还复用 `DuckDBManager` 的连接管理、`ExecuteQuery`、批次读取、取消处理和 DuckDB 值到 PG Datum 的转换。Prism 通过 Quack 将已签名的只读查询发往常驻 worker。直接出现在最外层结果列的整型或 `numeric` 平均值由 DuckDB 计算精确的 `SUM` 和 `COUNT`，再由 PG backend 用原生 `numeric` 除法还原结果和值的小数位数。用这类平均值排序时，DuckDB 用按 PG 规则舍入后的 `numeric` 值作为排序键。直接输出且不参与排序或去重的 `numeric / numeric` 也由 PG 完成除法。计划和 `EXPLAIN` 不含 Quack 凭据。 [PostgreSQL 聚合类型](https://www.postgresql.org/docs/19/functions-aggregate.html)
 
-用于排序和比较的 `AVG` 可在镜像端完成，输入可以是整数表达式或已知精度和小数位数的 `numeric` 列。比较支持 `HAVING` 和标量子查询中的平均值及其加减乘表达式。DuckDB 计算 `SUM(x)` 和非空的 `COUNT(x)`，再用插件注册的精确除法计算平均值。除法按 PG 19 的规则选择小数位数，恰好半值时向远离零的方向舍入。中间和超出 DuckDB 的 `DECIMAL(38,s)` 范围，或平均值无法精确存入 `DECIMAL(38,24)` 时，按镜像查询失败规则处理。 [镜像平均值实现](../src/prism_numeric.c)
+用于排序和比较的 `AVG` 可在镜像端完成，输入可以是整数表达式或已知精度和小数位数的 `numeric` 列。比较支持 `HAVING` 和标量子查询中的平均值及其加减乘表达式，也支持固定舍入位数的 `HAVING ROUND(AVG(x), n)` 比较。DuckDB 计算 `SUM(x)` 和非空的 `COUNT(x)`，再用插件注册的精确除法计算平均值。除法按 PG 19 的规则选择小数位数，恰好半值时向远离零的方向舍入。中间和超出 DuckDB 的 `DECIMAL(38,s)` 范围，或平均值无法精确存入 `DECIMAL(38,24)` 时，按镜像查询失败规则处理。 [镜像平均值实现](../src/prism_numeric.c)
 
 整数 `/` 按 PostgreSQL 解析出的 `smallint`、`integer` 或 `bigint` 返回类型下推到 DuckDB 的 `//`。商向零截断，除零和溢出分别返回 SQLSTATE `22012` 和 `22003`。
+
+日期、`timestamp` 和 `timestamptz` 之间的常用转换可下推，包括按 `date_trunc('month', fee_time)::date` 分组和排序。带时区的转换和两参数 `date_trunc` 读取执行时的 `TimeZone`（IANA 时区名称）。带时区的 `date_trunc` 支持年、季度、月、周、日、时、分、秒。显式 `AT TIME ZONE` 和三参数 `date_trunc` 支持常量 IANA 区域名和 `UTC`。
 
 `EXTRACT` 的已支持日期和时间单位保留 PG 的数值类型和公元前年份。兼容的三参数 `regexp_replace` 使用同一个 DuckDB 函数，并保留 PG 默认的换行匹配行为。涉及正则选择顺序、特有转义或 locale 的表达式可能回退，具体取决于两个引擎的语义。 [PostgreSQL 模式匹配](https://www.postgresql.org/docs/19/functions-matching.html) [DuckDB 正则表达式](https://duckdb.org/docs/2.0/sql/functions/regular_expressions)
 
 受支持的聚合可带 `FILTER (WHERE ...)`，过滤条件也需通过表达式校验。每个聚合保留自己的条件。`AVG(x) FILTER (WHERE p)` 拆分时，`SUM(x)` 和 `COUNT(x)` 都使用同一个 `FILTER (WHERE p)`。`EXPLAIN (VERBOSE)` 的 `Mirror SQL` 可用于核对。 [DuckDB 聚合过滤](https://duckdb.org/docs/current/sql/query_syntax/filter)
 
-会话模式开关变化会使 PostgreSQL 的缓存计划失效。允许带参数的查询保留已校验的查询树，执行时把参数替换为有类型的常量，再经同一个上游转换器生成镜像 SQL。已生成的镜像计划也会在执行时重新检查镜像、权限和会话状态。[Prism 衔接补丁](../patches/pg_duckdb-prism-executor.patch)
+报表可以使用复合 `COUNT(DISTINCT (a,b,…))`、`ROLLUP`、`CUBE`、`GROUPING SETS` 和 `GROUPING()`。窗口帧支持非负整数常量偏移的 `ROWS`。排行榜可以使用 `DISTINCT ON`、按字节顺序的 `COLLATE "C"`，以及首个排序键为聚合值的分组榜单上的 `FETCH FIRST … WITH TIES`。条数为正整数常量，查询省略 `OFFSET`、去重和窗口函数。Prism 使用完整排序键计算 `RANK()`，保留截点并列。
+
+`to_char(timestamp, format)` 和 `to_char(timestamptz, format)` 支持常用常量模板，包括 `YYYY-MM`、`YYYY-MM-DD"T"HH24:MI:SS.MS`、ISO 周日期、英文月和星期缩写以及部分 `FM` 模板。带时区的格式化使用执行时的会话时区。区域化模板（如 `TMMonth`）、时区缩写以及未支持的标记由 PostgreSQL 执行。文本排序仍按查询的排序规则校验。 [PostgreSQL 日期格式](https://www.postgresql.org/docs/19/functions-formatting.html)
+
+固定正步长和常量原点的 `date_bin` 支持两种时间戳。`EXTRACT(DOW/ISODOW …)` 支持日期和两种时间戳。`FROM generate_series(timestamp, timestamp, interval)` 支持有限常量起止点和正步长，可用于与镜像左连接补齐日期。带时区的重载允许常量区间和同方向的正负步长，最多展开 4096 个时间点。PG 按会话或显式时区生成时间点，DuckDB 执行后续连接及聚合。 [PostgreSQL 日期时间函数](https://www.postgresql.org/docs/19/functions-datetime.html)
+
+`ILIKE` 和 `NOT ILIKE` 支持常量或绑定参数模式，以及常量 `ESCAPE`。`"C"` 大小写规则可转为完整正则匹配。使用启用了 ICU 的 PostgreSQL SDK 构建时，确定性 ICU 排序规则（含数据库默认 ICU locale）使用同一个 ICU 库在镜像端转换大小写，再执行带转义的匹配。标准预编译包采用不带 ICU 的构建，ICU 匹配由 PostgreSQL 执行。语义等价的 ASCII 值及无转义 ASCII 模式可以走 DuckDB 原生匹配。逐行变化的模式和其他大小写规则由 PostgreSQL 执行。
+
+最外层直接输出且舍入位数为常量的 `ROUND(AVG(x), n)` 使用 PG 的精确除法和舍入。`HAVING` 中对定标 `numeric` 列或整数表达式的平均值取舍入，使用 DuckDB 中的精确除法，再比较舍入结果。`STDDEV_SAMP(numeric(p,s))` 在 `p <= 19` 时可把计数、和与平方和交给 DuckDB，再由 PG 完成精确开方。这个聚合出现在 `HAVING`、排序或去重时由 PostgreSQL 执行。DuckDB 的分组筛选看不到在 PG 中完成的最终值。
+
+最外层结果中的 `percentile_disc` 支持有符号整数、可精确映射的 `numeric(p,s)`、常量分位点和从 1 开始的一维常量分位点数组。对同一排序表达式、方向和过滤条件的多个标量分位点，共用一次聚合。`percentile_cont` 支持同样的整数和定标 `numeric` 列作为输入、标量常量分位点和不参与排序的最外层结果。DuckDB 用选择算法定位相邻值，PG backend 完成 `double precision` 插值。两者保留升降序和聚合 `FILTER`。每个 worker 的 `prism.percentile_memory` 默认限制为 `256MB`，覆盖并发查询的分位数状态及合并时的临时扩容。超限时按镜像查询失败规则处理，该参数可通过重载配置调整。 [PostgreSQL 聚合函数](https://www.postgresql.org/docs/19/functions-aggregate.html)
+
+会话模式开关变化会使 PostgreSQL 的缓存计划失效。允许带参数的查询保留已校验的查询树，执行时把参数替换为有类型的常量，再经同一个上游转换器生成镜像 SQL。依赖 `TimeZone` 的日期查询也在执行时生成 SQL。已生成的镜像计划会在执行时重新检查镜像、权限和会话状态。[Prism 衔接补丁](../patches/pg_duckdb-prism-executor.patch)
 
 ## 在 PG 19.0 上对照结果
 
@@ -112,8 +144,9 @@ Prism 校验已绑定的查询树、各层表是否可读镜像及已知的跨�
 | 可表示的精确数值加减乘和 `SUM`，直接输出的整型或 `numeric` 平均值和 `numeric` 除法 | 共享 DuckDB 扫描和聚合，必要时由 PG 完成最后一步精确除法 |
 | 比较条件中的固定精度 `AVG(numeric)`，含标量子查询 | 共享 DuckDB 执行 `SUM/COUNT`、精确除法和比较 |
 | 带绑定参数的上述查询，包括带引号的字符串、整数、可精确表示的小数和 NULL | 共享 DuckDB 执行 |
-| 同时访问镜像表和未镜像表，包括嵌套 CTE | 回退 |
-| 整数 `/`、用户自定义函数、写入型 CTE、仅大小写不同的冲突名称 | 回退 |
+| 镜像分组汇总关联未镜像字典表 | 支持的形态可用镜像聚合和 PG JOIN |
+| 其他同时访问镜像表和未镜像表的查询 | 回退 |
+| 用户自定义函数、写入型 CTE、仅大小写不同的冲突名称 | 回退 |
 
 镜像选择依据模式、查询形态和运行状态。应用语义回归覆盖绑定协议、generic/custom plan、按 LSN 等待、镜像不可用时的回退及严格模式。[接入验收脚本](../test/application.py)
 

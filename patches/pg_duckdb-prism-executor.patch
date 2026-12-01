@@ -1,12 +1,13 @@
 diff --git a/include/pgduckdb/pg/types.hpp b/include/pgduckdb/pg/types.hpp
-index 30e5b99..e5f4605 100644
+index 30e5b99..33d77b5 100644
 --- a/include/pgduckdb/pg/types.hpp
 +++ b/include/pgduckdb/pg/types.hpp
-@@ -8,6 +8,7 @@ bool IsDomainType(Oid type_oid);
+@@ -8,6 +8,8 @@ bool IsDomainType(Oid type_oid);
  bool IsArrayDomainType(Oid type_oid);
  Oid GetBaseTypeAndTypmod(Oid attribute_type_oid, int32_t *type_modifier);
  Datum StringToNumeric(const char *str);
-+Datum NumericDivide(const char *left, const char *right);
++Datum NumericDivide(const char *left, const char *right, bool round, int32_t scale);
++Datum NumericSampleStddev(int64_t count, const char *sum, const char *squares);
  Datum StringToVarbit(const char *str);
  const char *VarbitToString(Datum pg_varbit);
  } // namespace pgduckdb::pg
@@ -23,33 +24,79 @@ index 74318fa..4329d46 100644
  
  } // namespace pgduckdb
 diff --git a/include/pgduckdb/pgduckdb_ruleutils.h b/include/pgduckdb/pgduckdb_ruleutils.h
-index 05ca704..28c79b1 100644
+index 05ca704..28e9e19 100644
 --- a/include/pgduckdb/pgduckdb_ruleutils.h
 +++ b/include/pgduckdb/pgduckdb_ruleutils.h
-@@ -11,6 +11,11 @@ typedef struct StarReconstructionContext {
+@@ -11,6 +11,13 @@ typedef struct StarReconstructionContext {
  char *pgduckdb_relation_name(Oid relid);
  char *pgduckdb_function_name(Oid function_oid, bool *use_variadic_p);
  char *pgduckdb_get_querydef(Query *);
 +char *pgduckdb_prism_get_querydef(Query *, List *, List *);
 +bool pgduckdb_prism_deparsing(void);
++void pgduckdb_prism_reject_translation(void);
 +bool pgduckdb_prism_integer_division(Oid function);
++char *pgduckdb_prism_ilike_regex(Node *pattern, char **ascii_pattern);
 +bool pgduckdb_prism_finishes_numeric(const Node *);
 +void pgduckdb_prism_bind_numeric_outputs(Query *);
  char *pgduckdb_get_tabledef(Oid relation_id);
  char *pgduckdb_get_alter_tabledef(Oid relation_oid, AlterTableStmt *alter_stmt);
  char *pgduckdb_get_rename_relationdef(Oid relation_oid, RenameStmt *rename_stmt);
 diff --git a/src/pg/types.cpp b/src/pg/types.cpp
-index 9ce683b..3a5cf4b 100644
+index 9ce683b..6cbe14b 100644
 --- a/src/pg/types.cpp
 +++ b/src/pg/types.cpp
-@@ -72,6 +72,12 @@ StringToNumeric(const char *str) {
+@@ -72,6 +72,56 @@ StringToNumeric(const char *str) {
  	return PostgresFunctionGuard(StringToNumeric_C, str);
  }
  
 +Datum
-+NumericDivide(const char *left, const char *right) {
-+	return PostgresFunctionGuard(DirectFunctionCall2Coll, numeric_div, InvalidOid,
-+	                             StringToNumeric(left), StringToNumeric(right));
++NumericDivide(const char *left, const char *right, bool round, int32_t scale) {
++	Datum quotient = PostgresFunctionGuard(DirectFunctionCall2Coll, numeric_div, InvalidOid,
++	                                       StringToNumeric(left), StringToNumeric(right));
++	if (round) {
++		quotient = PostgresFunctionGuard(DirectFunctionCall2Coll, numeric_round, InvalidOid,
++		                                quotient, Int32GetDatum(scale));
++	}
++	return quotient;
++}
++
++Datum
++NumericSampleStddev(int64_t count, const char *sum, const char *squares) {
++	const auto unary = [](PGFunction fn, Datum value) {
++		return PostgresFunctionGuard(DirectFunctionCall1Coll, fn, InvalidOid, value);
++	};
++	const auto binary = [](PGFunction fn, Datum left, Datum right) {
++		return PostgresFunctionGuard(DirectFunctionCall2Coll, fn, InvalidOid, left, right);
++	};
++	const Datum n = unary(int8_numeric, Int64GetDatum(count));
++	const Datum nm1 = unary(int8_numeric, Int64GetDatum(count - 1));
++	const Datum x = StringToNumeric(sum);
++	const Datum x2 = StringToNumeric(squares);
++	const Datum numerator = binary(numeric_sub, binary(numeric_mul, n, x2), binary(numeric_mul, x, x));
++	const Datum zero = unary(int8_numeric, Int64GetDatum(0));
++	if (DatumGetInt32(binary(numeric_cmp, numerator, zero)) <= 0) {
++		return zero;
++	}
++	const Datum variance = binary(numeric_div, numerator, binary(numeric_mul, n, nm1));
++	const Datum scale = unary(numeric_scale, variance);
++	const Datum root = unary(numeric_sqrt, variance);
++	if (DatumGetInt32(unary(numeric_scale, root)) == DatumGetInt32(scale)) {
++		return root;
++	}
++
++	// numeric_stddev rounds sqrt at the variance scale. If the public sqrt
++	// chose more digits, an upward double rounding can cross one midpoint.
++	const Datum rounded = binary(numeric_round, root, scale);
++	if (DatumGetInt32(binary(numeric_cmp, rounded, zero)) == 0) {
++		return rounded;
++	}
++	const auto half_unit = std::string("5e-") + std::to_string(DatumGetInt32(scale) + 1);
++	const Datum half = StringToNumeric(half_unit.c_str());
++	const Datum midpoint = binary(numeric_sub, rounded, half);
++	if (DatumGetInt32(binary(numeric_cmp, variance, binary(numeric_mul, midpoint, midpoint))) < 0) {
++		return binary(numeric_round, binary(numeric_sub, rounded, binary(numeric_add, half, half)), scale);
++	}
++	return rounded;
 +}
 +
  static Datum
@@ -128,19 +175,21 @@ index b4c854d..0e1e628 100644
  }
  
 diff --git a/src/pgduckdb_node.cpp b/src/pgduckdb_node.cpp
-index 7c374ff..12d2b80 100644
+index 7c374ff..32bfaae 100644
 --- a/src/pgduckdb_node.cpp
 +++ b/src/pgduckdb_node.cpp
-@@ -2,6 +2,7 @@
+@@ -2,25 +2,35 @@
  #include "duckdb.hpp"
  #include "duckdb/common/exception/conversion_exception.hpp"
  #include "duckdb/common/exception.hpp"
 +#include "duckdb/common/error_data.hpp"
  #include "duckdb/main/query_result_stream.hpp"
-
+ 
  #include "pgduckdb/logger.hpp"
-@@ -10,17 +11,23 @@
+ #include "pgduckdb/pgduckdb_hooks.hpp"
+ #include "pgduckdb/pgduckdb_planner.hpp"
  #include "pgduckdb/pgduckdb_types.hpp"
++#include "pgduckdb/pgduckdb_utils.hpp"
  #include "pgduckdb/vendor/pg_explain.hpp"
  #include "pgduckdb/pg/explain.hpp"
 +#include "pgduckdb/pg/types.hpp"
@@ -148,6 +197,7 @@ index 7c374ff..12d2b80 100644
  extern "C" {
  #include "postgres.h"
 +#include "fmgr.h"
++#include "utils/fmgrprotos.h"
 +#include "catalog/pg_type_d.h"
  #include "miscadmin.h"
  #include "tcop/pquery.h"
@@ -158,12 +208,13 @@ index 7c374ff..12d2b80 100644
  }
  
  #include "pgduckdb/pgduckdb_node.hpp"
++#include <cmath>
  #include "pgduckdb/pgduckdb_duckdb.hpp"
 +#include "pgduckdb/pgduckdb_metadata_cache.hpp"
  #include "pgduckdb/utility/cpp_wrapper.hpp"
  #include "pgduckdb/utility/signal_guard.hpp"
  
-@@ -42,6 +49,7 @@ typedef struct DuckdbScanState {
+@@ -42,6 +52,7 @@ typedef struct DuckdbScanState {
  	const Query *query;
  	ParamListInfo params;
  	duckdb::Connection *duckdb_connection;
@@ -171,7 +222,7 @@ index 7c374ff..12d2b80 100644
  	duckdb::PreparedStatement *prepared_statement;
  	bool is_executed;
  	bool fetch_next;
-@@ -246,7 +254,7 @@ ExecuteQuery(DuckdbScanState *state) {
+@@ -246,7 +257,7 @@ ExecuteQuery(DuckdbScanState *state) {
  	// result. This is required for cases like CTAS from a Postgres table, where allowing streaming results could lead
  	// to race conditions on Postgres resources.
  	// Checkout discussion: https://github.com/duckdb/pg_duckdb/discussions/866
@@ -180,7 +231,7 @@ index 7c374ff..12d2b80 100644
  	auto pending = prepared.Submit(named_values);
  	if (pending->HasError()) {
  		return pending->ThrowError();
-@@ -350,6 +358,30 @@ struct CancelInterruptsHoldoffGuard {
+@@ -350,6 +361,95 @@ struct CancelInterruptsHoldoffGuard {
  	CancelInterruptsHoldoffGuard &operator=(const CancelInterruptsHoldoffGuard &) = delete;
  };
  
@@ -190,7 +241,10 @@ index 7c374ff..12d2b80 100644
 +		return false;
 +	}
 +	const auto &fields = duckdb::StructType::GetChildTypes(type);
-+	return fields.size() == 2 && fields[0].first == "prism_dividend" && fields[1].first == "prism_divisor" &&
++	bool rounded = fields.size() == 3 && fields[2].first == "prism_scale" &&
++	               fields[2].second.id() == duckdb::LogicalTypeId::INTEGER;
++	return (fields.size() == 2 || rounded) &&
++	       fields[0].first == "prism_dividend" && fields[1].first == "prism_divisor" &&
 +	       (fields[0].second.id() == duckdb::LogicalTypeId::DECIMAL ||
 +	        fields[0].second.id() == duckdb::LogicalTypeId::BIGINT ||
 +	        fields[0].second.id() == duckdb::LogicalTypeId::HUGEINT) &&
@@ -198,20 +252,82 @@ index 7c374ff..12d2b80 100644
 +	        fields[1].second.id() == duckdb::LogicalTypeId::BIGINT);
 +}
 +
++static bool
++PrismNumericMoments(const duckdb::LogicalType &type) {
++	if (type.id() != duckdb::LogicalTypeId::STRUCT) {
++		return false;
++	}
++	const auto &fields = duckdb::StructType::GetChildTypes(type);
++	return fields.size() == 3 && fields[0].first == "prism_count" &&
++	       fields[0].second.id() == duckdb::LogicalTypeId::BIGINT && fields[1].first == "prism_sum" &&
++	       fields[1].second.id() == duckdb::LogicalTypeId::DECIMAL && fields[2].first == "prism_squares" &&
++	       fields[2].second.id() == duckdb::LogicalTypeId::DECIMAL;
++}
++
++static bool
++PrismContinuousState(const duckdb::LogicalType &type) {
++	if (type.id() != duckdb::LogicalTypeId::STRUCT) {
++		return false;
++	}
++	const auto &fields = duckdb::StructType::GetChildTypes(type);
++	return fields.size() == 4 && fields[0].first == "prism_first" && fields[1].first == "prism_last" &&
++	       fields[0].second == fields[1].second && fields[2].first == "prism_count" &&
++	       fields[2].second.id() == duckdb::LogicalTypeId::BIGINT && fields[3].first == "prism_fraction" &&
++	       fields[3].second.id() == duckdb::LogicalTypeId::DOUBLE;
++}
++
++// Keep the multiply/subtract in its own expression, as in PostgreSQL's
++// ordered-set finalizer. This permits the same compiler FP contraction.
++[[gnu::noinline]] static double
++PrismPercentilePortion(double fraction, double last, double rank) {
++	return fraction * last - rank;
++}
++
++static Datum
++PrismFinishContinuous(const duckdb::Value &state) {
++	const auto &values = duckdb::StructValue::GetChildren(state);
++	const double last_rank = static_cast<double>(values[2].GetValue<int64_t>() - 1);
++	const double fraction = values[3].GetValue<double>();
++	const double position = fraction * last_rank;
++	const double rank = std::floor(position);
++	auto as_float = [](const duckdb::Value &value) {
++		auto text = value.ToString();
++		return DatumGetFloat8(PostgresFunctionGuard(DirectFunctionCall1Coll, float8in, InvalidOid,
++		                                             CStringGetDatum(text.c_str())));
++	};
++	const double first = as_float(values[0]);
++	if (position == rank) {
++		return Float8GetDatum(first);
++	}
++	const double last = as_float(values[1]);
++	return Float8GetDatum(first + PrismPercentilePortion(fraction, last_rank, rank) * (last - first));
++}
++
 +static void
 +PrismFinishNumeric(TupleTableSlot *slot, const duckdb::Value &pair, idx_t col) {
 +	const auto &values = duckdb::StructValue::GetChildren(pair);
-+	slot->tts_isnull[col] = values[0].IsNull() || values[1].IsNull();
++	if (PrismNumericMoments(pair.type())) {
++		const int64_t count = values[0].GetValue<int64_t>();
++		slot->tts_isnull[col] = count < 2;
++		if (count >= 2) {
++			slot->tts_values[col] = pgduckdb::pg::NumericSampleStddev(count, values[1].ToString().c_str(),
++			                                                       values[2].ToString().c_str());
++		}
++		return;
++	}
++	bool rounded = values.size() == 3;
++	slot->tts_isnull[col] = values[0].IsNull() || values[1].IsNull() || (rounded && values[2].IsNull());
 +	if (!slot->tts_isnull[col]) {
-+		slot->tts_values[col] =
-+		    pgduckdb::pg::NumericDivide(values[0].ToString().c_str(), values[1].ToString().c_str());
++		int32_t scale = rounded ? values[2].GetValue<int32_t>() : 0;
++		slot->tts_values[col] = pgduckdb::pg::NumericDivide(values[0].ToString().c_str(),
++		                                                 values[1].ToString().c_str(), rounded, scale);
 +	}
 +}
 +
  static TupleTableSlot *
  Duckdb_ExecCustomScan_Cpp(CustomScanState *node) {
  	CancelInterruptsHoldoffGuard cancel_holdoff_guard;
-@@ -361,7 +393,7 @@ Duckdb_ExecCustomScan_Cpp(CustomScanState *node) {
+@@ -361,7 +461,7 @@ Duckdb_ExecCustomScan_Cpp(CustomScanState *node) {
  		TupleTableSlot *slot = duckdb_scan_state->css.ss.ss_ScanTupleSlot;
  		MemoryContext old_context;
  
@@ -220,16 +336,21 @@ index 7c374ff..12d2b80 100644
  			ExecClearTuple(slot);
  			return slot;
  		}
-@@ -393,6 +425,8 @@ Duckdb_ExecCustomScan_Cpp(CustomScanState *node) {
+@@ -393,6 +493,13 @@ Duckdb_ExecCustomScan_Cpp(CustomScanState *node) {
  			auto value = duckdb_scan_state->current_data_chunk->GetValue(col, duckdb_scan_state->current_row);
  			if (value.IsNull()) {
  				slot->tts_isnull[col] = true;
 +			} else if (duckdb_scan_state->prism_remote && value.type().id() == duckdb::LogicalTypeId::STRUCT) {
-+				PrismFinishNumeric(slot, value, col);
++				if (TupleDescAttr(slot->tts_tupleDescriptor, col)->atttypid == FLOAT8OID) {
++					slot->tts_isnull[col] = false;
++					slot->tts_values[col] = PrismFinishContinuous(value);
++				} else {
++					PrismFinishNumeric(slot, value, col);
++				}
  			} else {
  				slot->tts_isnull[col] = false;
  				if (!pgduckdb::ConvertDuckToPostgresValue(slot, value, col)) {
-@@ -520,8 +554,148 @@ Duckdb_ExplainCustomScan(CustomScanState *node, List * /*ancestors*/, ExplainSta
+@@ -520,8 +627,150 @@ Duckdb_ExplainCustomScan(CustomScanState *node, List * /*ancestors*/, ExplainSta
  	InvokeCPPFunc(Duckdb_ExplainCustomScan_Cpp, node, es);
  }
  
@@ -321,8 +442,10 @@ index 7c374ff..12d2b80 100644
 +			// The pg_duckdb converter checks the range for the PG tuple type.
 +			bool integer_result = integer_type(expected) &&
 +			                      (integer_type(received) || types[i].id() == duckdb::LogicalTypeId::HUGEINT);
-+			bool numeric_pair = expected == NUMERICOID && PrismNumericPair(types[i]);
-+			if (expected != received && !varchar_result && !integer_result && !numeric_pair) {
++			bool numeric_state = expected == NUMERICOID &&
++			                     (PrismNumericPair(types[i]) || PrismNumericMoments(types[i]));
++			bool continuous_state = expected == FLOAT8OID && PrismContinuousState(types[i]);
++			if (expected != received && !varchar_result && !integer_result && !numeric_state && !continuous_state) {
 +				return nullptr;
 +			}
 +		}
@@ -374,12 +497,12 @@ index 7c374ff..12d2b80 100644
 +
  void
  DuckdbInitNode() {
-+	*find_rendezvous_variable("pg_duckdb.prism_executor_v7") = &prism_executor;
++	*find_rendezvous_variable("pg_duckdb.prism_executor_v10") = &prism_executor;
  	/* setup scan methods */
  	memset(&duckdb_scan_scan_methods, 0, sizeof(duckdb_scan_scan_methods));
  	duckdb_scan_scan_methods.CustomName = "DuckDBScan";
 diff --git a/src/pgduckdb_ruleutils.cpp b/src/pgduckdb_ruleutils.cpp
-index 267283d..94f7d73 100644
+index 267283d..9890ddd 100644
 --- a/src/pgduckdb_ruleutils.cpp
 +++ b/src/pgduckdb_ruleutils.cpp
 @@ -24,6 +24,7 @@ extern "C" {
@@ -390,7 +513,7 @@ index 267283d..94f7d73 100644
  #include "utils/guc.h"
  #include "utils/lsyscache.h"
  #include "utils/relcache.h"
-@@ -47,6 +48,55 @@ extern "C" {
+@@ -47,6 +48,110 @@ extern "C" {
  extern "C" {
  bool outermost_query = true;
  
@@ -399,7 +522,12 @@ index 267283d..94f7d73 100644
 +static Query *prism_query;
 +static List *prism_numeric_targets;
 +static List *prism_numeric_outputs;
-+static bool prism_missing_relation;
++static bool prism_translation_failed;
++
++void
++pgduckdb_prism_reject_translation(void) {
++	prism_translation_failed = true;
++}
 +
 +bool
 +pgduckdb_prism_deparsing(void) {
@@ -424,6 +552,56 @@ index 267283d..94f7d73 100644
 +	}
 +}
 +
++/* The router only admits constant ILIKE patterns with PostgreSQL C case
++ * conversion. Compile SQL wildcards and escaped code points to a full match. */
++char *
++pgduckdb_prism_ilike_regex(Node *pattern, char **ascii_pattern) {
++	bool native = ascii_pattern != nullptr;
++	const char *escape = "\\";
++	if (IsA(pattern, FuncExpr) && castNode(FuncExpr, pattern)->funcid == F_LIKE_ESCAPE_TEXT_TEXT) {
++		List *args = castNode(FuncExpr, pattern)->args;
++		native = false;
++		escape = TextDatumGetCString(lsecond_node(Const, args)->constvalue);
++		pattern = reinterpret_cast<Node *>(linitial(args));
++	}
++	const auto *value = castNode(Const, pattern);
++	if (value->constisnull) {
++		return pstrdup("NULL::VARCHAR");
++	}
++	const size_t escape_length = strlen(escape);
++	const char *literal = TextDatumGetCString(value->constvalue);
++	const char *p = literal;
++	StringInfoData regex;
++	initStringInfo(&regex);
++	while (*p) {
++		bool escaped = escape_length && strncmp(p, escape, escape_length) == 0;
++		if (escaped) {
++			p += escape_length;
++			if (!*p) {
++				prism_translation_failed = true;
++				return nullptr;
++			}
++		}
++		char c = *p++;
++		native = native && !escaped && static_cast<unsigned char>(c) < 0x80;
++		if (!escaped && (c == '%' || c == '_')) {
++			appendStringInfoString(&regex, c == '%' ? ".*" : ".");
++		} else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
++			char lower = c >= 'a' ? c : c - 'A' + 'a';
++			appendStringInfo(&regex, "[%c%c]", lower, lower - 'a' + 'A');
++		} else {
++			if (strchr("\\.^$|()[]{}*+?", c)) {
++				appendStringInfoChar(&regex, '\\');
++			}
++			appendStringInfoChar(&regex, c);
++		}
++	}
++	if (native) {
++		*ascii_pattern = quote_literal_cstr(literal);
++	}
++	return quote_literal_cstr(regex.data);
++}
++
 +bool
 +pgduckdb_prism_finishes_numeric(const Node *expression) {
 +	return list_member_ptr(prism_numeric_outputs, expression);
@@ -446,7 +624,7 @@ index 267283d..94f7d73 100644
  char *
  pgduckdb_function_name(Oid function_oid, bool *use_variadic_p) {
  	if (!pgduckdb::IsDuckdbOnlyFunction(function_oid)) {
-@@ -323,6 +373,9 @@ pgduckdb_reconstruct_star_step(StarReconstructionContext *ctx, ListCell *tle_cel
+@@ -323,6 +428,9 @@ pgduckdb_reconstruct_star_step(StarReconstructionContext *ctx, ListCell *tle_cel
  
  bool
  pgduckdb_replace_subquery_with_view(Query *query, StringInfo buf) {
@@ -456,20 +634,20 @@ index 267283d..94f7d73 100644
  	FuncExpr *func_expr = pgduckdb::GetDuckdbViewExprFromQuery(query);
  	if (!func_expr) {
  		/* Not a duckdb.view query, so we don't need to do anything */
-@@ -569,6 +622,12 @@ pgduckdb_db_and_schema_string(const char *postgres_schema_name, const char *duck
+@@ -569,6 +677,12 @@ pgduckdb_db_and_schema_string(const char *postgres_schema_name, const char *duck
   */
  char *
  pgduckdb_relation_name(Oid relation_oid) {
 +	if (prism_mirror_relations) {
 +		if (!list_member_oid(prism_mirror_relations, relation_oid)) {
-+			prism_missing_relation = true;
++			prism_translation_failed = true;
 +		}
 +		return psprintf("prism_mirror.r_%u", relation_oid);
 +	}
  	HeapTuple tp = SearchSysCache1(RELOID, ObjectIdGetDatum(relation_oid));
  	if (!HeapTupleIsValid(tp))
  		elog(ERROR, "cache lookup failed for relation %u", relation_oid);
-@@ -611,6 +670,45 @@ pgduckdb_get_querydef(Query *query) {
+@@ -611,6 +725,46 @@ pgduckdb_get_querydef(Query *query) {
  	return result;
  }
  
@@ -486,12 +664,13 @@ index 267283d..94f7d73 100644
 +	PG_TRY();
 +	{
 +		prism_mirror_relations = relations;
-+		prism_missing_relation = false;
++		prism_translation_failed = false;
 +		prism_query = query;
 +		prism_numeric_targets = numeric_targets;
 +		try {
++			SetConfigOption("IntervalStyle", "postgres", PGC_USERSET, PGC_S_SESSION);
 +			result = pgduckdb_get_querydef(query);
-+			if (prism_missing_relation) {
++			if (prism_translation_failed) {
 +				result = nullptr;
 +			}
 +		} catch (const std::exception &) {
@@ -504,7 +683,7 @@ index 267283d..94f7d73 100644
 +		prism_query = nullptr;
 +		prism_numeric_targets = NIL;
 +		prism_numeric_outputs = NIL;
-+		prism_missing_relation = false;
++		prism_translation_failed = false;
 +		outermost_query = saved_outermost;
 +		AtEOXact_GUC(false, save_nestlevel);
 +	}
@@ -515,242 +694,8 @@ index 267283d..94f7d73 100644
  /*
   * pgduckdb_get_tabledef returns the definition of a given table. This
   * definition includes table's schema, default column values, not null and check
-diff --git a/src/vendor/pg_ruleutils_19.c b/src/vendor/pg_ruleutils_19.c
-index caa4d0d..2abbc54 100644
---- a/src/vendor/pg_ruleutils_19.c
-+++ b/src/vendor/pg_ruleutils_19.c
-@@ -54,6 +54,7 @@
- #include "parser/parse_func.h"
- #include "parser/parse_oper.h"
- #include "parser/parse_relation.h"
-+#include "parser/scansup.h"
- #include "parser/parser.h"
- #include "parser/parsetree.h"
- #include "rewrite/rewriteHandler.h"
-@@ -61,6 +62,7 @@
- #include "rewrite/rewriteSupport.h"
- #include "utils/array.h"
- #include "utils/builtins.h"
-+#include "utils/datetime.h"
- #include "utils/fmgroids.h"
- #include "utils/guc.h"
- #include "utils/hsearch.h"
-@@ -483,6 +485,8 @@ static void get_func_expr(FuncExpr *expr, deparse_context *context,
- 						  bool showimplicit);
- static void get_agg_expr(Aggref *aggref, deparse_context *context,
- 						 Aggref *original_aggref);
-+static bool prism_exact_average(Aggref *aggref, deparse_context *context,
-+								 Aggref *original_aggref);
- static void get_agg_expr_helper(Aggref *aggref, deparse_context *context,
- 								Aggref *original_aggref, const char *funcname,
- 								const char *options, bool is_json_objectagg);
-@@ -5664,6 +5668,9 @@ get_query_def(Query *query, StringInfo buf, List *parentnamespace,
- 			flatten_group_exprs(NULL, query, query->havingQual);
- 	}
- 
-+	/* Flattening a PG 19 GROUP RTE can copy the target expressions. */
-+	pgduckdb_prism_bind_numeric_outputs(query);
-+
- 	/*
- 	 * Before we begin to examine the query, acquire locks on referenced
- 	 * relations, and fix up deleted columns in JOIN RTEs.  This ensures
-@@ -6763,8 +6770,13 @@ get_rule_orderby(List *orderList, List *targetList,
- 		TypeCacheEntry *typentry;
- 
- 		appendStringInfoString(buf, sep);
--		sortexpr = get_rule_sortgroupclause(srt->tleSortGroupRef, targetList,
--											force_colno, context);
-+		sortexpr = get_sortgroupclause_expr(srt, targetList);
-+		/* The sort key is the exact numeric result, including when a
-+		 * projected AVG is a pair of operands until PG finalizes it. */
-+		if (!pgduckdb_prism_deparsing() || force_colno || !IsA(sortexpr, Aggref) ||
-+			!prism_exact_average((Aggref *) sortexpr, context, (Aggref *) sortexpr))
-+			sortexpr = get_rule_sortgroupclause(srt->tleSortGroupRef, targetList,
-+												force_colno, context);
- 		sortcoltype = exprType(sortexpr);
- 		/* See whether operator is default < or > for datatype */
- 		typentry = lookup_type_cache(sortcoltype,
-@@ -10885,6 +10897,29 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
- 	Oid			opno = expr->opno;
- 	List	   *args = expr->args;
- 
-+	if (pgduckdb_prism_deparsing() && pgduckdb_prism_integer_division(get_opcode(opno)))
-+	{
-+		const char *type = format_type_be(expr->opresulttype);
-+
-+		/* Division must use the result width chosen by PostgreSQL. */
-+		appendStringInfoString(buf, "(CAST(");
-+		get_rule_expr(linitial(args), context, true);
-+		appendStringInfo(buf, " AS %s) // CAST(", type);
-+		get_rule_expr(lsecond(args), context, true);
-+		appendStringInfo(buf, " AS %s))", type);
-+		return;
-+	}
-+
-+	if (pgduckdb_prism_finishes_numeric((Node *) expr) && get_opcode(opno) == F_NUMERIC_DIV)
-+	{
-+		appendStringInfoString(buf, "struct_pack(prism_dividend := ");
-+		get_rule_expr(linitial(args), context, true);
-+		appendStringInfoString(buf, ", prism_divisor := ");
-+		get_rule_expr(lsecond(args), context, true);
-+		appendStringInfoChar(buf, ')');
-+		return;
-+	}
-+
- 	if (!PRETTY_PAREN(context))
- 		appendStringInfoChar(buf, '(');
- 	if (list_length(args) == 2)
-@@ -10931,6 +10966,57 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
- 	bool		use_variadic;
- 	ListCell   *l;
- 
-+	if (pgduckdb_prism_deparsing())
-+	{
-+		if (funcoid == F_NUMERIC_INT2 || funcoid == F_NUMERIC_INT4 || funcoid == F_NUMERIC_INT8)
-+		{
-+			int width = funcoid == F_NUMERIC_INT2 ? 5 : funcoid == F_NUMERIC_INT4 ? 10 : 19;
-+
-+			/* DuckDB's unqualified NUMERIC defaults to DECIMAL(18,3). */
-+			get_coercion_expr(linitial(expr->args), context, NUMERICOID,
-+							  (width << 16) + VARHDRSZ, (Node *) expr);
-+			return;
-+		}
-+		if (funcoid == F_EXTRACT_TEXT_DATE || funcoid == F_EXTRACT_TEXT_TIMESTAMP)
-+		{
-+			Const *field = linitial_node(Const, expr->args);
-+			Node *date = lsecond(expr->args);
-+			char *part = TextDatumGetCString(field->constvalue);
-+			int unit;
-+
-+			DecodeUnits(0, downcase_identifier(part, strlen(part), false, false), &unit);
-+			/* DuckDB returns BIGINT for integral units where PG returns
-+			 * numeric. PostgreSQL's calendar has no year zero. */
-+			appendStringInfoString(buf, "CAST(CASE WHEN NOT isfinite(");
-+			get_rule_expr(date, context, true);
-+			appendStringInfoString(buf, ") THEN error('non-finite PostgreSQL date') ELSE date_part(");
-+			get_const_expr(field, context, -1);
-+			appendStringInfoString(buf, ", ");
-+			get_rule_expr(date, context, true);
-+			appendStringInfoChar(buf, ')');
-+			if (unit == DTK_YEAR)
-+			{
-+				appendStringInfoString(buf, " - CASE WHEN ");
-+				get_rule_expr(date, context, true);
-+				appendStringInfoString(buf, " < DATE '0001-01-01' THEN 1 ELSE 0 END");
-+			}
-+			appendStringInfoString(buf, " END AS DECIMAL(19,0))");
-+			return;
-+		}
-+		if (funcoid == F_REGEXP_REPLACE_TEXT_TEXT_TEXT)
-+		{
-+			appendStringInfoString(buf, "regexp_replace(");
-+			foreach(l, expr->args)
-+			{
-+				get_rule_expr(lfirst(l), context, true);
-+				appendStringInfoString(buf, ", ");
-+			}
-+			/* PostgreSQL's default mode lets a dot match newlines. */
-+			appendStringInfoString(buf, "'s')");
-+			return;
-+		}
-+	}
-+
- 	/*
- 	 * If the function call came from an implicit coercion, then just show the
- 	 * first argument --- unless caller wants to see implicit coercions.
-@@ -11015,10 +11101,56 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
- /*
-  * get_agg_expr			- Parse back an Aggref node
-  */
-+static bool
-+prism_exact_average(Aggref *aggref, deparse_context *context, Aggref *original_aggref)
-+{
-+	Oid function = aggref->aggfnoid;
-+	bool integer = function == F_AVG_INT2 || function == F_AVG_INT4 || function == F_AVG_INT8;
-+	bool narrow_sum = function == F_AVG_INT2 || function == F_AVG_INT4;
-+	StringInfo buf = context->buf;
-+
-+	if (!integer && function != F_AVG_NUMERIC)
-+		return false;
-+	appendStringInfoString(buf, "system.main.prism_pg_numeric_avg(");
-+	if (integer)
-+		appendStringInfoString(buf, narrow_sum ? "CAST(CAST(" : "CAST(");
-+	get_agg_expr_helper(aggref, context, original_aggref, "sum", NULL, false);
-+	if (narrow_sum)
-+		appendStringInfoString(buf, " AS BIGINT)");
-+	if (integer)
-+		appendStringInfoString(buf, " AS DECIMAL(38,0))");
-+	appendStringInfoString(buf, ", ");
-+	get_agg_expr_helper(aggref, context, original_aggref, "count", NULL, false);
-+	appendStringInfoChar(buf, ')');
-+	return true;
-+}
-+
- static void
- get_agg_expr(Aggref *aggref, deparse_context *context,
- 			 Aggref *original_aggref)
- {
-+	Oid function = aggref->aggfnoid;
-+	bool narrow_sum = function == F_AVG_INT2 || function == F_AVG_INT4;
-+
-+	if (pgduckdb_prism_finishes_numeric((Node *) aggref) &&
-+		(function == F_AVG_NUMERIC || function == F_AVG_INT8 || narrow_sum))
-+	{
-+		StringInfo buf = context->buf;
-+
-+		/* The mirror computes the aggregate state. PG finishes the division. */
-+		appendStringInfoString(buf, "struct_pack(prism_dividend := ");
-+		if (narrow_sum)
-+			appendStringInfoString(buf, "CAST(");
-+		get_agg_expr_helper(aggref, context, original_aggref, "sum", NULL, false);
-+		if (narrow_sum)
-+			appendStringInfoString(buf, " AS BIGINT)");
-+		appendStringInfoString(buf, ", prism_divisor := ");
-+		get_agg_expr_helper(aggref, context, original_aggref, "count", NULL, false);
-+		appendStringInfoChar(buf, ')');
-+		return;
-+	}
-+	if (pgduckdb_prism_deparsing() && prism_exact_average(aggref, context, original_aggref))
-+		return;
- 	get_agg_expr_helper(aggref, context, original_aggref, NULL, NULL,
- 						false);
- }
-@@ -11652,6 +11784,33 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
- 
- 	extval = OidOutputFunctionCall(typoutput, constval->constvalue);
- 
-+	if (pgduckdb_prism_deparsing() && showtype >= 0)
-+	{
-+		if (constval->consttype == NUMERICOID)
-+		{
-+			const char *digits = extval + (*extval == '-');
-+			const char *point = strchr(digits, '.');
-+			int scale = point ? strlen(point + 1) : 0;
-+			int width = strlen(digits) - (point ? 1 + (*digits == '0') : 0);
-+
-+			/* Prism has verified the literal fits DuckDB's exact decimal range. */
-+			appendStringInfo(buf, "'%s'::DECIMAL(%d,%d)", extval, Max(width, 1), scale);
-+			pfree(extval);
-+			return;
-+		}
-+		if (constval->consttype == DATEOID)
-+		{
-+			int length = strlen(extval);
-+
-+			if (length > 3 && strcmp(extval + length - 3, " BC") == 0)
-+			{
-+				appendStringInfo(buf, "'%.*s (BC)'::DATE", length - 3, extval);
-+				pfree(extval);
-+				return;
-+			}
-+		}
-+	}
-+
- 	switch (constval->consttype)
- 	{
- 		case INT4OID:
 diff --git a/src/vendor/pg_ruleutils_18.c b/src/vendor/pg_ruleutils_18.c
-index abb9bf2..895bb3a 100644
+index abb9bf2..24455de 100644
 --- a/src/vendor/pg_ruleutils_18.c
 +++ b/src/vendor/pg_ruleutils_18.c
 @@ -54,6 +54,7 @@
@@ -761,15 +706,22 @@ index abb9bf2..895bb3a 100644
  #include "parser/parser.h"
  #include "parser/parsetree.h"
  #include "rewrite/rewriteHandler.h"
-@@ -61,6 +62,7 @@
+@@ -61,7 +62,14 @@
  #include "rewrite/rewriteSupport.h"
  #include "utils/array.h"
  #include "utils/builtins.h"
 +#include "utils/datetime.h"
  #include "utils/fmgroids.h"
++#include "utils/fmgrprotos.h"
++#include "common/int.h"
++#include "utils/pg_locale.h"
++#include "pgtime.h"
++#include "common/shortest_dec.h"
++#include "utils/timestamp.h"
  #include "utils/guc.h"
  #include "utils/hsearch.h"
-@@ -482,6 +484,8 @@ static void get_func_expr(FuncExpr *expr, deparse_context *context,
+ #include "utils/lsyscache.h"
+@@ -482,6 +490,8 @@ static void get_func_expr(FuncExpr *expr, deparse_context *context,
  						  bool showimplicit);
  static void get_agg_expr(Aggref *aggref, deparse_context *context,
  						 Aggref *original_aggref);
@@ -778,7 +730,7 @@ index abb9bf2..895bb3a 100644
  static void get_agg_expr_helper(Aggref *aggref, deparse_context *context,
  								Aggref *original_aggref, const char *funcname,
  								const char *options, bool is_json_objectagg);
-@@ -5653,6 +5657,9 @@ get_query_def(Query *query, StringInfo buf, List *parentnamespace,
+@@ -5653,6 +5663,9 @@ get_query_def(Query *query, StringInfo buf, List *parentnamespace,
  			flatten_group_exprs(NULL, query, query->havingQual);
  	}
  
@@ -788,7 +740,32 @@ index abb9bf2..895bb3a 100644
  	/*
  	 * Before we begin to examine the query, acquire locks on referenced
  	 * relations, and fix up deleted columns in JOIN RTEs.  This ensures
-@@ -6741,8 +6748,13 @@ get_rule_orderby(List *orderList, List *targetList,
+@@ -5961,7 +5974,8 @@ get_select_query_def(Query *query, deparse_context *context)
+ 							 -PRETTYINDENT_STD, PRETTYINDENT_STD, 0);
+ 		get_rule_expr(query->limitOffset, context, false);
+ 	}
+-	if (query->limitCount != NULL)
++	if (query->limitCount != NULL &&
++		!(pgduckdb_prism_deparsing() && query->limitOption == LIMIT_OPTION_WITH_TIES))
+ 	{
+ 		if (query->limitOption == LIMIT_OPTION_WITH_TIES)
+ 		{
+@@ -6226,6 +6240,14 @@ get_basic_select_query(Query *query, deparse_context *context)
+ 	/* Add the WINDOW clause if needed */
+ 	if (query->windowClause != NIL)
+ 		get_rule_windowclause(query, context);
++
++	if (pgduckdb_prism_deparsing() && query->limitOption == LIMIT_OPTION_WITH_TIES)
++	{
++		appendStringInfoString(buf, " QUALIFY rank() OVER (ORDER BY ");
++		get_rule_orderby(query->sortClause, query->targetList, false, context);
++		appendStringInfoString(buf, ") <= ");
++		get_rule_expr(query->limitCount, context, true);
++	}
+ }
+ 
+ /* ----------
+@@ -6741,8 +6763,13 @@ get_rule_orderby(List *orderList, List *targetList,
  		TypeCacheEntry *typentry;
  
  		appendStringInfoString(buf, sep);
@@ -804,10 +781,77 @@ index abb9bf2..895bb3a 100644
  		sortcoltype = exprType(sortexpr);
  		/* See whether operator is default < or > for datatype */
  		typentry = lookup_type_cache(sortcoltype,
-@@ -10791,6 +10803,29 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
+@@ -9832,8 +9859,11 @@ get_rule_expr(Node *node, deparse_context *context,
+ 				if (!PRETTY_PAREN(context))
+ 					appendStringInfoChar(buf, '(');
+ 				get_rule_expr_paren(arg, context, showimplicit, node);
+-				appendStringInfo(buf, " COLLATE %s",
+-								 generate_collation_name(collate->collOid));
++				/* The router has proved that this is bytewise ordering. */
++				if (pgduckdb_prism_deparsing())
++					appendStringInfoString(buf, " COLLATE \"C\"");
++				else
++					appendStringInfo(buf, " COLLATE %s", generate_collation_name(collate->collOid));
+ 				if (!PRETTY_PAREN(context))
+ 					appendStringInfoChar(buf, ')');
+ 			}
+@@ -10784,6 +10814,8 @@ looks_like_function(Node *node)
+ /*
+  * get_oper_expr			- Parse back an OpExpr node
+  */
++#include "prism_icu_like.inc"
++
+ static void
+ get_oper_expr(OpExpr *expr, deparse_context *context)
+ {
+@@ -10791,6 +10823,73 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
  	Oid			opno = expr->opno;
  	List	   *args = expr->args;
  
++	if (pgduckdb_prism_deparsing() &&
++		(get_opcode(opno) == F_TEXTICLIKE || get_opcode(opno) == F_TEXTICNLIKE))
++	{
++		Node *value = linitial(args);
++		Node *column = IsA(value, CollateExpr) ? (Node *) castNode(CollateExpr, value)->arg : value;
++#ifdef USE_ICU
++		pg_locale_t locale = pg_newlocale_from_collation(expr->inputcollid);
++#endif
++		char *ascii_pattern = NULL;
++		char *regex;
++
++#ifdef USE_ICU
++		if (!locale->ctype_is_c)
++		{
++			prism_icu_ilike(expr, context, locale);
++			return;
++		}
++#endif
++		regex = pgduckdb_prism_ilike_regex(lsecond(args),
++											 IsA(strip_implicit_coercions(column), Var) ? &ascii_pattern : NULL);
++
++		if (!regex)
++			return;
++		appendStringInfoString(buf, get_opcode(opno) == F_TEXTICLIKE ? "(" : "(NOT ");
++		if (ascii_pattern)
++		{
++			/* ASCII input and an unescaped ASCII pattern have the same
++			 * case conversion in both engines. Use the native matcher there. */
++			appendStringInfoString(buf, "CASE WHEN length(");
++			get_rule_expr(value, context, true);
++			appendStringInfoString(buf, ") = strlen(");
++			get_rule_expr(value, context, true);
++			appendStringInfoString(buf, ") THEN ");
++			get_rule_expr_paren(value, context, true, (Node *) expr);
++			appendStringInfo(buf, " ILIKE %s ELSE ", ascii_pattern);
++		}
++		appendStringInfoString(buf, "regexp_full_match(");
++		get_rule_expr(value, context, true);
++		appendStringInfo(buf, ", %s, 's')", regex);
++		if (ascii_pattern)
++			appendStringInfoString(buf, " END");
++		appendStringInfoChar(buf, ')');
++		return;
++	}
 +	if (pgduckdb_prism_deparsing() && pgduckdb_prism_integer_division(get_opcode(opno)))
 +	{
 +		const char *type = format_type_be(expr->opresulttype);
@@ -834,7 +878,44 @@ index abb9bf2..895bb3a 100644
  	if (!PRETTY_PAREN(context))
  		appendStringInfoChar(buf, '(');
  	if (list_length(args) == 2)
-@@ -10837,6 +10872,57 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
+@@ -10822,9 +10921,36 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
+ 		appendStringInfoChar(buf, ')');
+ }
+ 
++/* The mirror sends the aggregate state. PG applies numeric division and
++ * optional rounding after the group has been computed. */
++static void
++prism_average_state(Aggref *aggref, deparse_context *context, Aggref *original_aggref, Node *scale)
++{
++	StringInfo buf = context->buf;
++	bool narrow_sum = aggref->aggfnoid == F_AVG_INT2 || aggref->aggfnoid == F_AVG_INT4;
++
++	appendStringInfoString(buf, "struct_pack(prism_dividend := ");
++	if (narrow_sum)
++		appendStringInfoString(buf, "CAST(");
++	get_agg_expr_helper(aggref, context, original_aggref, "sum", NULL, false);
++	if (narrow_sum)
++		appendStringInfoString(buf, " AS BIGINT)");
++	appendStringInfoString(buf, ", prism_divisor := ");
++	get_agg_expr_helper(aggref, context, original_aggref, "count", NULL, false);
++	if (scale)
++	{
++		appendStringInfoString(buf, ", prism_scale := CAST(");
++		get_rule_expr(scale, context, true);
++		appendStringInfoString(buf, " AS INTEGER)");
++	}
++	appendStringInfoChar(buf, ')');
++}
++
+ /*
+  * get_func_expr			- Parse back a FuncExpr node
+  */
++#include "prism_calendar.inc"
++
+ static void
+ get_func_expr(FuncExpr *expr, deparse_context *context,
+ 			  bool showimplicit)
+@@ -10837,6 +10963,117 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
  	bool		use_variadic;
  	ListCell   *l;
  
@@ -849,29 +930,89 @@ index abb9bf2..895bb3a 100644
 +							  (width << 16) + VARHDRSZ, (Node *) expr);
 +			return;
 +		}
-+		if (funcoid == F_EXTRACT_TEXT_DATE || funcoid == F_EXTRACT_TEXT_TIMESTAMP)
++		if (funcoid == F_ROUND_NUMERIC_INT4 && pgduckdb_prism_finishes_numeric((Node *) expr))
++		{
++			Aggref *avg = linitial_node(Aggref, expr->args);
++
++			prism_average_state(avg, context, avg, lsecond(expr->args));
++			return;
++		}
++		if (funcoid == F_TO_CHAR_TIMESTAMP_TEXT || funcoid == F_TO_CHAR_TIMESTAMPTZ_TEXT)
++		{
++			prism_to_char(expr, context);
++			return;
++		}
++		if (funcoid == F_DATE_TRUNC_TEXT_TIMESTAMPTZ || funcoid == F_DATE_TRUNC_TEXT_TIMESTAMPTZ_TEXT)
++		{
++			prism_zoned_trunc(expr, context);
++			return;
++		}
++		if (funcoid == F_DATE_TIMESTAMPTZ || funcoid == F_TIMESTAMP_TIMESTAMPTZ ||
++			funcoid == F_TIMESTAMPTZ_TIMESTAMP || funcoid == F_TIMESTAMPTZ_DATE)
++		{
++			const char *zone = prism_session_zone();
++
++			if (funcoid == F_DATE_TIMESTAMPTZ)
++				appendStringInfoString(buf, "CAST(");
++			if (funcoid == F_TIMESTAMPTZ_DATE)
++			{
++				appendStringInfo(buf, "timezone(%s, CAST(", zone);
++				get_rule_expr(linitial(expr->args), context, true);
++				appendStringInfoString(buf, " AS TIMESTAMP))");
++			}
++			else
++				prism_calendar_timestamp(linitial(expr->args), zone, context);
++			if (funcoid == F_DATE_TIMESTAMPTZ)
++				appendStringInfoString(buf, " AS DATE)");
++			return;
++		}
++		if (funcoid == F_DATE_BIN_INTERVAL_TIMESTAMP_TIMESTAMP || funcoid == F_DATE_BIN_INTERVAL_TIMESTAMPTZ_TIMESTAMPTZ)
++		{
++			const Interval *stride = DatumGetIntervalP(linitial_node(Const, expr->args)->constvalue);
++			int64 width = stride->day * USECS_PER_DAY + stride->time;
++
++			appendStringInfoString(buf, funcoid == F_DATE_BIN_INTERVAL_TIMESTAMP_TIMESTAMP ?
++								   "system.main.prism_pg_date_bin(" : "system.main.prism_pg_date_bin_tz(");
++			get_rule_expr(lsecond(expr->args), context, true);
++			appendStringInfo(buf, ", " INT64_FORMAT "::BIGINT, ", width);
++			get_rule_expr(lthird(expr->args), context, true);
++			appendStringInfoChar(buf, ')');
++			return;
++		}
++		if (funcoid == F_EXTRACT_TEXT_DATE || funcoid == F_EXTRACT_TEXT_TIMESTAMP || funcoid == F_EXTRACT_TEXT_TIMESTAMPTZ)
 +		{
 +			Const *field = linitial_node(Const, expr->args);
 +			Node *date = lsecond(expr->args);
 +			char *part = TextDatumGetCString(field->constvalue);
 +			int unit;
 +
-+			DecodeUnits(0, downcase_identifier(part, strlen(part), false, false), &unit);
++			char *lower = downcase_identifier(part, strlen(part), false, false);
++			const char *zone = funcoid == F_EXTRACT_TEXT_TIMESTAMPTZ ? prism_session_zone() : NULL;
++
++			if (DecodeUnits(0, lower, &unit) == UNKNOWN_FIELD)
++				DecodeSpecial(0, lower, &unit);
++			if (unit != DTK_YEAR)
++			{
++				/* Both engines return NULL for these fields on infinite inputs. */
++				appendStringInfoString(buf, "CAST(date_part(");
++				get_const_expr(field, context, -1);
++				appendStringInfoString(buf, ", ");
++				prism_calendar_timestamp(date, zone, context);
++				appendStringInfoString(buf, ") AS DECIMAL(19,0))");
++				return;
++			}
 +			/* DuckDB returns BIGINT for integral units where PG returns
 +			 * numeric. PostgreSQL's calendar has no year zero. */
 +			appendStringInfoString(buf, "CAST(CASE WHEN NOT isfinite(");
-+			get_rule_expr(date, context, true);
++			prism_calendar_timestamp(date, zone, context);
 +			appendStringInfoString(buf, ") THEN error('non-finite PostgreSQL date') ELSE date_part(");
 +			get_const_expr(field, context, -1);
 +			appendStringInfoString(buf, ", ");
-+			get_rule_expr(date, context, true);
++			prism_calendar_timestamp(date, zone, context);
 +			appendStringInfoChar(buf, ')');
-+			if (unit == DTK_YEAR)
-+			{
-+				appendStringInfoString(buf, " - CASE WHEN ");
-+				get_rule_expr(date, context, true);
-+				appendStringInfoString(buf, " < DATE '0001-01-01' THEN 1 ELSE 0 END");
-+			}
++			appendStringInfoString(buf, " - CASE WHEN ");
++			prism_calendar_timestamp(date, zone, context);
++			appendStringInfoString(buf, " < DATE '0001-01-01' THEN 1 ELSE 0 END");
 +			appendStringInfoString(buf, " END AS DECIMAL(19,0))");
 +			return;
 +		}
@@ -892,7 +1033,7 @@ index abb9bf2..895bb3a 100644
  	/*
  	 * If the function call came from an implicit coercion, then just show the
  	 * first argument --- unless caller wants to see implicit coercions.
-@@ -10921,10 +11007,56 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
+@@ -10921,10 +11158,79 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
  /*
   * get_agg_expr			- Parse back an Aggref node
   */
@@ -920,6 +1061,8 @@ index abb9bf2..895bb3a 100644
 +	return true;
 +}
 +
++#include "prism_percentile.inc"
++
  static void
  get_agg_expr(Aggref *aggref, deparse_context *context,
  			 Aggref *original_aggref)
@@ -927,21 +1070,42 @@ index abb9bf2..895bb3a 100644
 +	Oid function = aggref->aggfnoid;
 +	bool narrow_sum = function == F_AVG_INT2 || function == F_AVG_INT4;
 +
++	if (pgduckdb_prism_deparsing() &&
++		(function == F_PERCENTILE_DISC_FLOAT8_ANYELEMENT || function == F_PERCENTILE_DISC__FLOAT8_ANYELEMENT ||
++		 function == F_PERCENTILE_CONT_FLOAT8_FLOAT8))
++	{
++		prism_percentile(aggref, context);
++		return;
++	}
++
++	if (pgduckdb_prism_finishes_numeric((Node *) aggref) && function == F_STDDEV_SAMP_NUMERIC)
++	{
++		StringInfo buf = context->buf;
++		Node *arg = (Node *) linitial_node(TargetEntry, aggref->args)->expr;
++
++		appendStringInfoString(buf, "struct_pack(prism_count := ");
++		get_agg_expr_helper(aggref, context, original_aggref, "count", NULL, false);
++		appendStringInfoString(buf, ", prism_sum := ");
++		get_agg_expr_helper(aggref, context, original_aggref, "sum", NULL, false);
++		appendStringInfoString(buf, ", prism_squares := sum(");
++		get_rule_expr(arg, context, true);
++		appendStringInfoString(buf, " * ");
++		get_rule_expr(arg, context, true);
++		appendStringInfoChar(buf, ')');
++		if (aggref->aggfilter)
++		{
++			appendStringInfoString(buf, " FILTER (WHERE ");
++			get_rule_expr((Node *) aggref->aggfilter, context, false);
++			appendStringInfoChar(buf, ')');
++		}
++		appendStringInfoChar(buf, ')');
++		return;
++	}
++
 +	if (pgduckdb_prism_finishes_numeric((Node *) aggref) &&
 +		(function == F_AVG_NUMERIC || function == F_AVG_INT8 || narrow_sum))
 +	{
-+		StringInfo buf = context->buf;
-+
-+		/* The mirror computes the aggregate state. PG finishes the division. */
-+		appendStringInfoString(buf, "struct_pack(prism_dividend := ");
-+		if (narrow_sum)
-+			appendStringInfoString(buf, "CAST(");
-+		get_agg_expr_helper(aggref, context, original_aggref, "sum", NULL, false);
-+		if (narrow_sum)
-+			appendStringInfoString(buf, " AS BIGINT)");
-+		appendStringInfoString(buf, ", prism_divisor := ");
-+		get_agg_expr_helper(aggref, context, original_aggref, "count", NULL, false);
-+		appendStringInfoChar(buf, ')');
++		prism_average_state(aggref, context, original_aggref, NULL);
 +		return;
 +	}
 +	if (pgduckdb_prism_deparsing() && prism_exact_average(aggref, context, original_aggref))
@@ -949,7 +1113,32 @@ index abb9bf2..895bb3a 100644
  	get_agg_expr_helper(aggref, context, original_aggref, NULL, NULL,
  						false);
  }
-@@ -11552,6 +11684,33 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
+@@ -11547,11 +11853,58 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
+ 		return;
+ 	}
+ 
++	/* Keep the exact instant and avoid relying on DuckDB accepting PG's
++	 * syntax for BC timestamps or historical offsets with seconds. */
++	if (pgduckdb_prism_deparsing() &&
++		(constval->consttype == TIMESTAMPOID || constval->consttype == TIMESTAMPTZOID))
++	{
++		Timestamp value = DatumGetTimestamp(constval->constvalue);
++		int64 micros;
++
++		if (!TIMESTAMP_NOT_FINITE(value))
++		{
++			if (pg_add_s64_overflow(value, USECS_PER_DAY * (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE), &micros))
++				pgduckdb_prism_reject_translation();
++			else
++				appendStringInfo(buf, "%s(" INT64_FORMAT "::BIGINT)",
++								 constval->consttype == TIMESTAMPTZOID ? "make_timestamptz" : "make_timestamp",
++								 micros);
++			return;
++		}
++	}
++
+ 	getTypeOutputInfo(constval->consttype,
+ 					  &typoutput, &typIsVarlena);
  
  	extval = OidOutputFunctionCall(typoutput, constval->constvalue);
  
@@ -983,3 +1172,968 @@ index abb9bf2..895bb3a 100644
  	switch (constval->consttype)
  	{
  		case INT4OID:
+@@ -12461,6 +12814,10 @@ get_from_clause_item(Node *jtnode, Query *query, deparse_context *context)
+ 			case RTE_FUNCTION:
+ 				/* Function RTE */
+ 				rtfunc1 = (RangeTblFunction *) linitial(rte->functions);
++				if (pgduckdb_prism_deparsing() && list_length(rte->functions) == 1 &&
++					prism_emit_zoned_series(rtfunc1, rte->funcordinality, context))
++					break;
++
+ 
+ 				/*
+ 				 * Omit ROWS FROM() syntax for just one function, unless it
+diff --git a/src/vendor/pg_ruleutils_19.c b/src/vendor/pg_ruleutils_19.c
+index caa4d0d..ffca811 100644
+--- a/src/vendor/pg_ruleutils_19.c
++++ b/src/vendor/pg_ruleutils_19.c
+@@ -54,6 +54,7 @@
+ #include "parser/parse_func.h"
+ #include "parser/parse_oper.h"
+ #include "parser/parse_relation.h"
++#include "parser/scansup.h"
+ #include "parser/parser.h"
+ #include "parser/parsetree.h"
+ #include "rewrite/rewriteHandler.h"
+@@ -61,7 +62,14 @@
+ #include "rewrite/rewriteSupport.h"
+ #include "utils/array.h"
+ #include "utils/builtins.h"
++#include "utils/datetime.h"
+ #include "utils/fmgroids.h"
++#include "utils/fmgrprotos.h"
++#include "common/int.h"
++#include "utils/pg_locale.h"
++#include "pgtime.h"
++#include "common/shortest_dec.h"
++#include "utils/timestamp.h"
+ #include "utils/guc.h"
+ #include "utils/hsearch.h"
+ #include "utils/lsyscache.h"
+@@ -483,6 +491,8 @@ static void get_func_expr(FuncExpr *expr, deparse_context *context,
+ 						  bool showimplicit);
+ static void get_agg_expr(Aggref *aggref, deparse_context *context,
+ 						 Aggref *original_aggref);
++static bool prism_exact_average(Aggref *aggref, deparse_context *context,
++								 Aggref *original_aggref);
+ static void get_agg_expr_helper(Aggref *aggref, deparse_context *context,
+ 								Aggref *original_aggref, const char *funcname,
+ 								const char *options, bool is_json_objectagg);
+@@ -5664,6 +5674,9 @@ get_query_def(Query *query, StringInfo buf, List *parentnamespace,
+ 			flatten_group_exprs(NULL, query, query->havingQual);
+ 	}
+ 
++	/* Flattening a PG 19 GROUP RTE can copy the target expressions. */
++	pgduckdb_prism_bind_numeric_outputs(query);
++
+ 	/*
+ 	 * Before we begin to examine the query, acquire locks on referenced
+ 	 * relations, and fix up deleted columns in JOIN RTEs.  This ensures
+@@ -5972,7 +5985,8 @@ get_select_query_def(Query *query, deparse_context *context)
+ 							 -PRETTYINDENT_STD, PRETTYINDENT_STD, 0);
+ 		get_rule_expr(query->limitOffset, context, false);
+ 	}
+-	if (query->limitCount != NULL)
++	if (query->limitCount != NULL &&
++		!(pgduckdb_prism_deparsing() && query->limitOption == LIMIT_OPTION_WITH_TIES))
+ 	{
+ 		if (query->limitOption == LIMIT_OPTION_WITH_TIES)
+ 		{
+@@ -6248,6 +6262,14 @@ get_basic_select_query(Query *query, deparse_context *context)
+ 	/* Add the WINDOW clause if needed */
+ 	if (query->windowClause != NIL)
+ 		get_rule_windowclause(query, context);
++
++	if (pgduckdb_prism_deparsing() && query->limitOption == LIMIT_OPTION_WITH_TIES)
++	{
++		appendStringInfoString(buf, " QUALIFY rank() OVER (ORDER BY ");
++		get_rule_orderby(query->sortClause, query->targetList, false, context);
++		appendStringInfoString(buf, ") <= ");
++		get_rule_expr(query->limitCount, context, true);
++	}
+ }
+ 
+ /* ----------
+@@ -6763,8 +6785,13 @@ get_rule_orderby(List *orderList, List *targetList,
+ 		TypeCacheEntry *typentry;
+ 
+ 		appendStringInfoString(buf, sep);
+-		sortexpr = get_rule_sortgroupclause(srt->tleSortGroupRef, targetList,
+-											force_colno, context);
++		sortexpr = get_sortgroupclause_expr(srt, targetList);
++		/* The sort key is the exact numeric result, including when a
++		 * projected AVG is a pair of operands until PG finalizes it. */
++		if (!pgduckdb_prism_deparsing() || force_colno || !IsA(sortexpr, Aggref) ||
++			!prism_exact_average((Aggref *) sortexpr, context, (Aggref *) sortexpr))
++			sortexpr = get_rule_sortgroupclause(srt->tleSortGroupRef, targetList,
++												force_colno, context);
+ 		sortcoltype = exprType(sortexpr);
+ 		/* See whether operator is default < or > for datatype */
+ 		typentry = lookup_type_cache(sortcoltype,
+@@ -9915,8 +9942,11 @@ get_rule_expr(Node *node, deparse_context *context,
+ 				if (!PRETTY_PAREN(context))
+ 					appendStringInfoChar(buf, '(');
+ 				get_rule_expr_paren(arg, context, showimplicit, node);
+-				appendStringInfo(buf, " COLLATE %s",
+-								 generate_collation_name(collate->collOid));
++				/* The router has proved that this is bytewise ordering. */
++				if (pgduckdb_prism_deparsing())
++					appendStringInfoString(buf, " COLLATE \"C\"");
++				else
++					appendStringInfo(buf, " COLLATE %s", generate_collation_name(collate->collOid));
+ 				if (!PRETTY_PAREN(context))
+ 					appendStringInfoChar(buf, ')');
+ 			}
+@@ -10878,6 +10908,8 @@ looks_like_function(Node *node)
+ /*
+  * get_oper_expr			- Parse back an OpExpr node
+  */
++#include "prism_icu_like.inc"
++
+ static void
+ get_oper_expr(OpExpr *expr, deparse_context *context)
+ {
+@@ -10885,6 +10917,73 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
+ 	Oid			opno = expr->opno;
+ 	List	   *args = expr->args;
+ 
++	if (pgduckdb_prism_deparsing() &&
++		(get_opcode(opno) == F_TEXTICLIKE || get_opcode(opno) == F_TEXTICNLIKE))
++	{
++		Node *value = linitial(args);
++		Node *column = IsA(value, CollateExpr) ? (Node *) castNode(CollateExpr, value)->arg : value;
++#ifdef USE_ICU
++		pg_locale_t locale = pg_newlocale_from_collation(expr->inputcollid);
++#endif
++		char *ascii_pattern = NULL;
++		char *regex;
++
++#ifdef USE_ICU
++		if (!locale->ctype_is_c)
++		{
++			prism_icu_ilike(expr, context, locale);
++			return;
++		}
++#endif
++		regex = pgduckdb_prism_ilike_regex(lsecond(args),
++											 IsA(strip_implicit_coercions(column), Var) ? &ascii_pattern : NULL);
++
++		if (!regex)
++			return;
++		appendStringInfoString(buf, get_opcode(opno) == F_TEXTICLIKE ? "(" : "(NOT ");
++		if (ascii_pattern)
++		{
++			/* ASCII input and an unescaped ASCII pattern have the same
++			 * case conversion in both engines. Use the native matcher there. */
++			appendStringInfoString(buf, "CASE WHEN length(");
++			get_rule_expr(value, context, true);
++			appendStringInfoString(buf, ") = strlen(");
++			get_rule_expr(value, context, true);
++			appendStringInfoString(buf, ") THEN ");
++			get_rule_expr_paren(value, context, true, (Node *) expr);
++			appendStringInfo(buf, " ILIKE %s ELSE ", ascii_pattern);
++		}
++		appendStringInfoString(buf, "regexp_full_match(");
++		get_rule_expr(value, context, true);
++		appendStringInfo(buf, ", %s, 's')", regex);
++		if (ascii_pattern)
++			appendStringInfoString(buf, " END");
++		appendStringInfoChar(buf, ')');
++		return;
++	}
++	if (pgduckdb_prism_deparsing() && pgduckdb_prism_integer_division(get_opcode(opno)))
++	{
++		const char *type = format_type_be(expr->opresulttype);
++
++		/* Division must use the result width chosen by PostgreSQL. */
++		appendStringInfoString(buf, "(CAST(");
++		get_rule_expr(linitial(args), context, true);
++		appendStringInfo(buf, " AS %s) // CAST(", type);
++		get_rule_expr(lsecond(args), context, true);
++		appendStringInfo(buf, " AS %s))", type);
++		return;
++	}
++
++	if (pgduckdb_prism_finishes_numeric((Node *) expr) && get_opcode(opno) == F_NUMERIC_DIV)
++	{
++		appendStringInfoString(buf, "struct_pack(prism_dividend := ");
++		get_rule_expr(linitial(args), context, true);
++		appendStringInfoString(buf, ", prism_divisor := ");
++		get_rule_expr(lsecond(args), context, true);
++		appendStringInfoChar(buf, ')');
++		return;
++	}
++
+ 	if (!PRETTY_PAREN(context))
+ 		appendStringInfoChar(buf, '(');
+ 	if (list_length(args) == 2)
+@@ -10916,9 +11015,36 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
+ 		appendStringInfoChar(buf, ')');
+ }
+ 
++/* The mirror sends the aggregate state. PG applies numeric division and
++ * optional rounding after the group has been computed. */
++static void
++prism_average_state(Aggref *aggref, deparse_context *context, Aggref *original_aggref, Node *scale)
++{
++	StringInfo buf = context->buf;
++	bool narrow_sum = aggref->aggfnoid == F_AVG_INT2 || aggref->aggfnoid == F_AVG_INT4;
++
++	appendStringInfoString(buf, "struct_pack(prism_dividend := ");
++	if (narrow_sum)
++		appendStringInfoString(buf, "CAST(");
++	get_agg_expr_helper(aggref, context, original_aggref, "sum", NULL, false);
++	if (narrow_sum)
++		appendStringInfoString(buf, " AS BIGINT)");
++	appendStringInfoString(buf, ", prism_divisor := ");
++	get_agg_expr_helper(aggref, context, original_aggref, "count", NULL, false);
++	if (scale)
++	{
++		appendStringInfoString(buf, ", prism_scale := CAST(");
++		get_rule_expr(scale, context, true);
++		appendStringInfoString(buf, " AS INTEGER)");
++	}
++	appendStringInfoChar(buf, ')');
++}
++
+ /*
+  * get_func_expr			- Parse back a FuncExpr node
+  */
++#include "prism_calendar.inc"
++
+ static void
+ get_func_expr(FuncExpr *expr, deparse_context *context,
+ 			  bool showimplicit)
+@@ -10931,6 +11057,117 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
+ 	bool		use_variadic;
+ 	ListCell   *l;
+ 
++	if (pgduckdb_prism_deparsing())
++	{
++		if (funcoid == F_NUMERIC_INT2 || funcoid == F_NUMERIC_INT4 || funcoid == F_NUMERIC_INT8)
++		{
++			int width = funcoid == F_NUMERIC_INT2 ? 5 : funcoid == F_NUMERIC_INT4 ? 10 : 19;
++
++			/* DuckDB's unqualified NUMERIC defaults to DECIMAL(18,3). */
++			get_coercion_expr(linitial(expr->args), context, NUMERICOID,
++							  (width << 16) + VARHDRSZ, (Node *) expr);
++			return;
++		}
++		if (funcoid == F_ROUND_NUMERIC_INT4 && pgduckdb_prism_finishes_numeric((Node *) expr))
++		{
++			Aggref *avg = linitial_node(Aggref, expr->args);
++
++			prism_average_state(avg, context, avg, lsecond(expr->args));
++			return;
++		}
++		if (funcoid == F_TO_CHAR_TIMESTAMP_TEXT || funcoid == F_TO_CHAR_TIMESTAMPTZ_TEXT)
++		{
++			prism_to_char(expr, context);
++			return;
++		}
++		if (funcoid == F_DATE_TRUNC_TEXT_TIMESTAMPTZ || funcoid == F_DATE_TRUNC_TEXT_TIMESTAMPTZ_TEXT)
++		{
++			prism_zoned_trunc(expr, context);
++			return;
++		}
++		if (funcoid == F_DATE_TIMESTAMPTZ || funcoid == F_TIMESTAMP_TIMESTAMPTZ ||
++			funcoid == F_TIMESTAMPTZ_TIMESTAMP || funcoid == F_TIMESTAMPTZ_DATE)
++		{
++			const char *zone = prism_session_zone();
++
++			if (funcoid == F_DATE_TIMESTAMPTZ)
++				appendStringInfoString(buf, "CAST(");
++			if (funcoid == F_TIMESTAMPTZ_DATE)
++			{
++				appendStringInfo(buf, "timezone(%s, CAST(", zone);
++				get_rule_expr(linitial(expr->args), context, true);
++				appendStringInfoString(buf, " AS TIMESTAMP))");
++			}
++			else
++				prism_calendar_timestamp(linitial(expr->args), zone, context);
++			if (funcoid == F_DATE_TIMESTAMPTZ)
++				appendStringInfoString(buf, " AS DATE)");
++			return;
++		}
++		if (funcoid == F_DATE_BIN_INTERVAL_TIMESTAMP_TIMESTAMP || funcoid == F_DATE_BIN_INTERVAL_TIMESTAMPTZ_TIMESTAMPTZ)
++		{
++			const Interval *stride = DatumGetIntervalP(linitial_node(Const, expr->args)->constvalue);
++			int64 width = stride->day * USECS_PER_DAY + stride->time;
++
++			appendStringInfoString(buf, funcoid == F_DATE_BIN_INTERVAL_TIMESTAMP_TIMESTAMP ?
++								   "system.main.prism_pg_date_bin(" : "system.main.prism_pg_date_bin_tz(");
++			get_rule_expr(lsecond(expr->args), context, true);
++			appendStringInfo(buf, ", " INT64_FORMAT "::BIGINT, ", width);
++			get_rule_expr(lthird(expr->args), context, true);
++			appendStringInfoChar(buf, ')');
++			return;
++		}
++		if (funcoid == F_EXTRACT_TEXT_DATE || funcoid == F_EXTRACT_TEXT_TIMESTAMP || funcoid == F_EXTRACT_TEXT_TIMESTAMPTZ)
++		{
++			Const *field = linitial_node(Const, expr->args);
++			Node *date = lsecond(expr->args);
++			char *part = TextDatumGetCString(field->constvalue);
++			int unit;
++
++			char *lower = downcase_identifier(part, strlen(part), false, false);
++			const char *zone = funcoid == F_EXTRACT_TEXT_TIMESTAMPTZ ? prism_session_zone() : NULL;
++
++			if (DecodeUnits(0, lower, &unit) == UNKNOWN_FIELD)
++				DecodeSpecial(0, lower, &unit);
++			if (unit != DTK_YEAR)
++			{
++				/* Both engines return NULL for these fields on infinite inputs. */
++				appendStringInfoString(buf, "CAST(date_part(");
++				get_const_expr(field, context, -1);
++				appendStringInfoString(buf, ", ");
++				prism_calendar_timestamp(date, zone, context);
++				appendStringInfoString(buf, ") AS DECIMAL(19,0))");
++				return;
++			}
++			/* DuckDB returns BIGINT for integral units where PG returns
++			 * numeric. PostgreSQL's calendar has no year zero. */
++			appendStringInfoString(buf, "CAST(CASE WHEN NOT isfinite(");
++			prism_calendar_timestamp(date, zone, context);
++			appendStringInfoString(buf, ") THEN error('non-finite PostgreSQL date') ELSE date_part(");
++			get_const_expr(field, context, -1);
++			appendStringInfoString(buf, ", ");
++			prism_calendar_timestamp(date, zone, context);
++			appendStringInfoChar(buf, ')');
++			appendStringInfoString(buf, " - CASE WHEN ");
++			prism_calendar_timestamp(date, zone, context);
++			appendStringInfoString(buf, " < DATE '0001-01-01' THEN 1 ELSE 0 END");
++			appendStringInfoString(buf, " END AS DECIMAL(19,0))");
++			return;
++		}
++		if (funcoid == F_REGEXP_REPLACE_TEXT_TEXT_TEXT)
++		{
++			appendStringInfoString(buf, "regexp_replace(");
++			foreach(l, expr->args)
++			{
++				get_rule_expr(lfirst(l), context, true);
++				appendStringInfoString(buf, ", ");
++			}
++			/* PostgreSQL's default mode lets a dot match newlines. */
++			appendStringInfoString(buf, "'s')");
++			return;
++		}
++	}
++
+ 	/*
+ 	 * If the function call came from an implicit coercion, then just show the
+ 	 * first argument --- unless caller wants to see implicit coercions.
+@@ -11015,10 +11252,79 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
+ /*
+  * get_agg_expr			- Parse back an Aggref node
+  */
++static bool
++prism_exact_average(Aggref *aggref, deparse_context *context, Aggref *original_aggref)
++{
++	Oid function = aggref->aggfnoid;
++	bool integer = function == F_AVG_INT2 || function == F_AVG_INT4 || function == F_AVG_INT8;
++	bool narrow_sum = function == F_AVG_INT2 || function == F_AVG_INT4;
++	StringInfo buf = context->buf;
++
++	if (!integer && function != F_AVG_NUMERIC)
++		return false;
++	appendStringInfoString(buf, "system.main.prism_pg_numeric_avg(");
++	if (integer)
++		appendStringInfoString(buf, narrow_sum ? "CAST(CAST(" : "CAST(");
++	get_agg_expr_helper(aggref, context, original_aggref, "sum", NULL, false);
++	if (narrow_sum)
++		appendStringInfoString(buf, " AS BIGINT)");
++	if (integer)
++		appendStringInfoString(buf, " AS DECIMAL(38,0))");
++	appendStringInfoString(buf, ", ");
++	get_agg_expr_helper(aggref, context, original_aggref, "count", NULL, false);
++	appendStringInfoChar(buf, ')');
++	return true;
++}
++
++#include "prism_percentile.inc"
++
+ static void
+ get_agg_expr(Aggref *aggref, deparse_context *context,
+ 			 Aggref *original_aggref)
+ {
++	Oid function = aggref->aggfnoid;
++	bool narrow_sum = function == F_AVG_INT2 || function == F_AVG_INT4;
++
++	if (pgduckdb_prism_deparsing() &&
++		(function == F_PERCENTILE_DISC_FLOAT8_ANYELEMENT || function == F_PERCENTILE_DISC__FLOAT8_ANYELEMENT ||
++		 function == F_PERCENTILE_CONT_FLOAT8_FLOAT8))
++	{
++		prism_percentile(aggref, context);
++		return;
++	}
++
++	if (pgduckdb_prism_finishes_numeric((Node *) aggref) && function == F_STDDEV_SAMP_NUMERIC)
++	{
++		StringInfo buf = context->buf;
++		Node *arg = (Node *) linitial_node(TargetEntry, aggref->args)->expr;
++
++		appendStringInfoString(buf, "struct_pack(prism_count := ");
++		get_agg_expr_helper(aggref, context, original_aggref, "count", NULL, false);
++		appendStringInfoString(buf, ", prism_sum := ");
++		get_agg_expr_helper(aggref, context, original_aggref, "sum", NULL, false);
++		appendStringInfoString(buf, ", prism_squares := sum(");
++		get_rule_expr(arg, context, true);
++		appendStringInfoString(buf, " * ");
++		get_rule_expr(arg, context, true);
++		appendStringInfoChar(buf, ')');
++		if (aggref->aggfilter)
++		{
++			appendStringInfoString(buf, " FILTER (WHERE ");
++			get_rule_expr((Node *) aggref->aggfilter, context, false);
++			appendStringInfoChar(buf, ')');
++		}
++		appendStringInfoChar(buf, ')');
++		return;
++	}
++
++	if (pgduckdb_prism_finishes_numeric((Node *) aggref) &&
++		(function == F_AVG_NUMERIC || function == F_AVG_INT8 || narrow_sum))
++	{
++		prism_average_state(aggref, context, original_aggref, NULL);
++		return;
++	}
++	if (pgduckdb_prism_deparsing() && prism_exact_average(aggref, context, original_aggref))
++		return;
+ 	get_agg_expr_helper(aggref, context, original_aggref, NULL, NULL,
+ 						false);
+ }
+@@ -11647,11 +11953,58 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
+ 		return;
+ 	}
+ 
++	/* Keep the exact instant and avoid relying on DuckDB accepting PG's
++	 * syntax for BC timestamps or historical offsets with seconds. */
++	if (pgduckdb_prism_deparsing() &&
++		(constval->consttype == TIMESTAMPOID || constval->consttype == TIMESTAMPTZOID))
++	{
++		Timestamp value = DatumGetTimestamp(constval->constvalue);
++		int64 micros;
++
++		if (!TIMESTAMP_NOT_FINITE(value))
++		{
++			if (pg_add_s64_overflow(value, USECS_PER_DAY * (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE), &micros))
++				pgduckdb_prism_reject_translation();
++			else
++				appendStringInfo(buf, "%s(" INT64_FORMAT "::BIGINT)",
++								 constval->consttype == TIMESTAMPTZOID ? "make_timestamptz" : "make_timestamp",
++								 micros);
++			return;
++		}
++	}
++
+ 	getTypeOutputInfo(constval->consttype,
+ 					  &typoutput, &typIsVarlena);
+ 
+ 	extval = OidOutputFunctionCall(typoutput, constval->constvalue);
+ 
++	if (pgduckdb_prism_deparsing() && showtype >= 0)
++	{
++		if (constval->consttype == NUMERICOID)
++		{
++			const char *digits = extval + (*extval == '-');
++			const char *point = strchr(digits, '.');
++			int scale = point ? strlen(point + 1) : 0;
++			int width = strlen(digits) - (point ? 1 + (*digits == '0') : 0);
++
++			/* Prism has verified the literal fits DuckDB's exact decimal range. */
++			appendStringInfo(buf, "'%s'::DECIMAL(%d,%d)", extval, Max(width, 1), scale);
++			pfree(extval);
++			return;
++		}
++		if (constval->consttype == DATEOID)
++		{
++			int length = strlen(extval);
++
++			if (length > 3 && strcmp(extval + length - 3, " BC") == 0)
++			{
++				appendStringInfo(buf, "'%.*s (BC)'::DATE", length - 3, extval);
++				pfree(extval);
++				return;
++			}
++		}
++	}
++
+ 	switch (constval->consttype)
+ 	{
+ 		case INT4OID:
+@@ -12607,6 +12960,10 @@ get_from_clause_item(Node *jtnode, Query *query, deparse_context *context)
+ 			case RTE_FUNCTION:
+ 				/* Function RTE */
+ 				rtfunc1 = (RangeTblFunction *) linitial(rte->functions);
++				if (pgduckdb_prism_deparsing() && list_length(rte->functions) == 1 &&
++					prism_emit_zoned_series(rtfunc1, rte->funcordinality, context))
++					break;
++
+ 
+ 				/*
+ 				 * Omit ROWS FROM() syntax for just one function, unless it
+diff --git a/src/vendor/prism_calendar.inc b/src/vendor/prism_calendar.inc
+new file mode 100644
+index 0000000..9d669e5
+--- /dev/null
++++ b/src/vendor/prism_calendar.inc
+@@ -0,0 +1,244 @@
++static const char *
++prism_session_zone(void)
++{
++	const char *zone = pg_get_timezone_name(session_timezone);
++
++	if (!zone)
++		pgduckdb_prism_reject_translation();
++	return quote_literal_cstr(zone ? zone : "UTC");
++}
++
++static void
++prism_calendar_timestamp(Node *value, const char *zone, deparse_context *context)
++{
++	if (zone)
++		appendStringInfo(context->buf, "timezone(%s, ", zone);
++	get_rule_expr(value, context, true);
++	if (zone)
++		appendStringInfoChar(context->buf, ')');
++}
++
++static void
++prism_zoned_trunc(FuncExpr *expr, deparse_context *context)
++{
++	StringInfo buf = context->buf;
++	Const *unit = linitial_node(Const, expr->args);
++	Node *value = lsecond(expr->args);
++	const char *field = TextDatumGetCString(unit->constvalue);
++	const char *zone = expr->funcid == F_DATE_TRUNC_TEXT_TIMESTAMPTZ_TEXT ?
++		quote_literal_cstr(TextDatumGetCString(lthird_node(Const, expr->args)->constvalue)) :
++		prism_session_zone();
++	bool subday = pg_strcasecmp(field, "hour") == 0 || pg_strcasecmp(field, "minute") == 0 ||
++		pg_strcasecmp(field, "second") == 0;
++
++	/* Rounding below a day preserves the input's UTC offset, including the
++	 * first occurrence of a repeated local hour when DST ends. */
++	if (subday)
++	{
++		appendStringInfoString(buf, "(CASE WHEN NOT isfinite(");
++		get_rule_expr(value, context, true);
++		appendStringInfoString(buf, ") THEN ");
++		get_rule_expr(value, context, true);
++		appendStringInfoString(buf, " ELSE make_timestamptz(epoch_us(");
++		get_rule_expr(value, context, true);
++		appendStringInfoString(buf, ") + (epoch_us(date_trunc(");
++	}
++	else
++		appendStringInfo(buf, "timezone(%s, date_trunc(", zone);
++	get_const_expr(unit, context, -1);
++	appendStringInfoString(buf, ", ");
++	prism_calendar_timestamp(value, zone, context);
++	if (subday)
++	{
++		appendStringInfoString(buf, ")) - epoch_us(");
++		prism_calendar_timestamp(value, zone, context);
++		appendStringInfoString(buf, "))) END)");
++	}
++	else
++		appendStringInfoString(buf, "))");
++}
++
++typedef struct PrismFormatToken
++{
++	const char *pg;
++	const char *duck;
++} PrismFormatToken;
++
++/* These tokens produce the same numeric or English rendering on both sides.
++ * Locale modifiers and unknown tokens are returned to PostgreSQL. */
++static const PrismFormatToken prism_format_tokens[] = {
++	{"HH24", "%H"}, {"HH12", "%I"}, {"HH", "%I"},
++	{"YYYY", NULL}, {"IYYY", NULL}, {"YYY", NULL}, {"YY", NULL},
++	{"FMHH24", "%-H"}, {"FMHH12", "%-I"}, {"FMDD", "%-d"}, {"FMMM", "%-m"},
++	{"FMMonth", "%B"}, {"FMDay", "%A"},
++	{"DDD", "%j"}, {"DD", "%d"}, {"MM", "%m"}, {"MI", "%M"}, {"SS", "%S"},
++	{"MS", "%g"}, {"US", "%f"}, {"IW", "%V"}, {"ID", "%u"},
++	{"Mon", "%b"}, {"Dy", "%a"}, {"AM", "%p"}, {"PM", "%p"}
++};
++
++static void
++prism_format_segment(StringInfo format, Node *value, const char *zone, deparse_context *context)
++{
++	if (!format->len)
++		return;
++	appendStringInfoString(context->buf, " || strftime(");
++	prism_calendar_timestamp(value, zone, context);
++	appendStringInfo(context->buf, ", %s)", quote_literal_cstr(format->data));
++	resetStringInfo(format);
++}
++
++static void
++prism_to_char(FuncExpr *expr, deparse_context *context)
++{
++	StringInfo buf = context->buf;
++	StringInfoData segment;
++	Node *value = linitial(expr->args);
++	const char *zone = expr->funcid == F_TO_CHAR_TIMESTAMPTZ_TEXT ? prism_session_zone() : NULL;
++	const char *format = TextDatumGetCString(lsecond_node(Const, expr->args)->constvalue);
++	bool quoted = false;
++
++	if (!*format)
++	{
++		appendStringInfoString(buf, "NULL::VARCHAR");
++		return;
++	}
++	initStringInfo(&segment);
++	appendStringInfoString(buf, "(CASE WHEN NOT coalesce(isfinite(");
++	get_rule_expr(value, context, true);
++	appendStringInfoString(buf, "), false) THEN NULL ELSE ''");
++	while (*format)
++	{
++		const PrismFormatToken *token = NULL;
++
++		if (*format == '"')
++		{
++			quoted = !quoted;
++			++format;
++			continue;
++		}
++		if (quoted && *format == '\\' && (format[1] == '"' || format[1] == '\\'))
++			++format;
++		else if (!quoted && ((*format >= 'A' && *format <= 'Z') || (*format >= 'a' && *format <= 'z')))
++		{
++			for (int i = 0; i < lengthof(prism_format_tokens); ++i)
++				if (strncmp(format, prism_format_tokens[i].pg, strlen(prism_format_tokens[i].pg)) == 0 &&
++					(!token || strlen(prism_format_tokens[i].pg) > strlen(token->pg)))
++					token = &prism_format_tokens[i];
++			if (!token)
++			{
++				pgduckdb_prism_reject_translation();
++				return;
++			}
++			format += strlen(token->pg);
++			if (token->duck)
++				appendStringInfoString(&segment, token->duck);
++			else
++			{
++				const char *year = token->pg[0] == 'I' ? "isoyear(" : "year(";
++				int width = strlen(token->pg);
++
++				prism_format_segment(&segment, value, zone, context);
++				if (width == 4)
++				{
++					appendStringInfo(buf, " || CASE WHEN %s", year);
++					prism_calendar_timestamp(value, zone, context);
++					appendStringInfo(buf, ") <= 0 THEN printf('%%04d', 1 - %s", year);
++					prism_calendar_timestamp(value, zone, context);
++					appendStringInfoString(buf, ")) ELSE strftime(");
++					prism_calendar_timestamp(value, zone, context);
++					appendStringInfo(buf, ", '%%%c') END", token->pg[0] == 'I' ? 'G' : 'Y');
++				}
++				else
++				{
++					appendStringInfo(buf, " || printf('%%0%dd', (CASE WHEN year(", width);
++					prism_calendar_timestamp(value, zone, context);
++					appendStringInfoString(buf, ") <= 0 THEN 1 - year(");
++					prism_calendar_timestamp(value, zone, context);
++					appendStringInfoString(buf, ") ELSE year(");
++					prism_calendar_timestamp(value, zone, context);
++					appendStringInfo(buf, ") END) %% %d)", width == 2 ? 100 : 1000);
++				}
++			}
++			continue;
++		}
++		if (*format == '%')
++			appendStringInfoChar(&segment, '%');
++		appendStringInfoChar(&segment, *format++);
++	}
++	if (quoted)
++	{
++		pgduckdb_prism_reject_translation();
++		return;
++	}
++	prism_format_segment(&segment, value, zone, context);
++	appendStringInfoString(buf, " END)");
++}
++
++static TimestampTz
++prism_zoned_series_bound(Node *bound)
++{
++	if (IsA(bound, Const))
++		return DatumGetTimestampTz(castNode(Const, bound)->constvalue);
++
++	FuncExpr *cast = castNode(FuncExpr, bound);
++	Datum value = linitial_node(Const, cast->args)->constvalue;
++
++	return DatumGetTimestampTz(DirectFunctionCall1(
++		cast->funcid == F_TIMESTAMPTZ_DATE ? date_timestamptz : timestamp_timestamptz, value));
++}
++
++static bool
++prism_emit_zoned_series(RangeTblFunction *range, bool ordinality, deparse_context *context)
++{
++	FuncExpr *call;
++	const Interval *step;
++	TimestampTz current;
++	TimestampTz stop;
++	Const *zone;
++	bool forward;
++	int count = 0;
++
++	if (!IsA(range->funcexpr, FuncExpr))
++		return false;
++	call = castNode(FuncExpr, range->funcexpr);
++	if (call->funcid != F_GENERATE_SERIES_TIMESTAMPTZ_TIMESTAMPTZ_INTERVAL &&
++		call->funcid != F_GENERATE_SERIES_TIMESTAMPTZ_TIMESTAMPTZ_INTERVAL_TEXT)
++		return false;
++	current = prism_zoned_series_bound(linitial(call->args));
++	stop = prism_zoned_series_bound(lsecond(call->args));
++	step = DatumGetIntervalP(lthird_node(Const, call->args)->constvalue);
++	zone = list_length(call->args) == 4 ? lfourth_node(Const, call->args) : NULL;
++	forward = step->month > 0 || step->day > 0 || step->time > 0;
++
++	/* Use PostgreSQL's calendar arithmetic for a bounded date spine.
++	 * DuckDB joins and aggregates these instants with the mirror. */
++	appendStringInfoString(context->buf, "(SELECT * FROM unnest([");
++	while (forward ? current <= stop : current >= stop)
++	{
++		TimestampTz next;
++		int64 micros;
++		Datum interval = PointerGetDatum(step);
++
++		if (count >= 4096 ||
++			pg_add_s64_overflow(current, USECS_PER_DAY * (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE), &micros))
++		{
++			pgduckdb_prism_reject_translation();
++			return true;
++		}
++		appendStringInfo(context->buf, "%smake_timestamptz(" INT64_FORMAT "::BIGINT)",
++						 count++ ? ", " : "", micros);
++		next = DatumGetTimestampTz(zone ?
++			DirectFunctionCall3(timestamptz_pl_interval_at_zone, TimestampTzGetDatum(current), interval,
++								zone->constvalue) :
++			DirectFunctionCall2(timestamptz_pl_interval, TimestampTzGetDatum(current), interval));
++		if (TIMESTAMP_NOT_FINITE(next) || (forward ? next <= current : next >= current))
++		{
++			pgduckdb_prism_reject_translation();
++			return true;
++		}
++		current = next;
++	}
++	appendStringInfo(context->buf, "]::TIMESTAMPTZ[])%s AS prism_series(generate_series%s))",
++					 ordinality ? " WITH ORDINALITY" : "", ordinality ? ", ordinality" : "");
++	return true;
++}
+diff --git a/src/vendor/prism_icu_like.inc b/src/vendor/prism_icu_like.inc
+new file mode 100644
+index 0000000..f2134b8
+--- /dev/null
++++ b/src/vendor/prism_icu_like.inc
+@@ -0,0 +1,72 @@
++#ifdef USE_ICU
++static void
++prism_icu_ilike(OpExpr *expr, deparse_context *context, pg_locale_t locale)
++{
++	StringInfo buf = context->buf;
++	Node *value = linitial(expr->args);
++	Node *pattern = lsecond(expr->args);
++	char *ascii = NULL;
++	Const *constant;
++	Datum normalized;
++	char *lower_pattern;
++	const char *name;
++	const char *alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
++	char folded[32];
++	bool invert = get_opcode(expr->opno) == F_TEXTICNLIKE;
++
++	/* The case mapping below applies PostgreSQL's resolved collation. */
++	while (IsA(value, CollateExpr) || IsA(value, RelabelType))
++		value = IsA(value, CollateExpr) ? (Node *) castNode(CollateExpr, value)->arg :
++			(Node *) castNode(RelabelType, value)->arg;
++
++	/* The common ASCII path already compiled and verified the escape syntax. */
++	if (!pgduckdb_prism_ilike_regex(pattern, &ascii))
++		return;
++	if (IsA(pattern, FuncExpr))
++	{
++		List *args = castNode(FuncExpr, pattern)->args;
++		Const *escape = lsecond_node(Const, args);
++
++		constant = linitial_node(Const, args);
++		normalized = constant->constisnull ? (Datum) 0 :
++			DirectFunctionCall2(like_escape, constant->constvalue, escape->constvalue);
++	}
++	else
++	{
++		constant = castNode(Const, pattern);
++		normalized = constant->constvalue;
++	}
++	if (constant->constisnull)
++	{
++		appendStringInfoString(buf, "NULL::BOOLEAN");
++		return;
++	}
++	lower_pattern = TextDatumGetCString(DirectFunctionCall1Coll(lower, expr->inputcollid, normalized));
++#if PG_VERSION_NUM >= 190000
++	name = locale->icu.locale;
++#else
++	name = locale->info.icu.locale;
++#endif
++
++	if (pg_strlower(folded, sizeof(folded), alphabet, 26, locale) != 26 ||
++		memcmp(folded, "abcdefghijklmnopqrstuvwxyz", 26) != 0)
++		ascii = NULL;
++	appendStringInfoString(buf, invert ? "(NOT " : "(");
++	if (ascii)
++	{
++		appendStringInfoString(buf, "CASE WHEN length(");
++		get_rule_expr(value, context, true);
++		appendStringInfoString(buf, ") = strlen(");
++		get_rule_expr(value, context, true);
++		appendStringInfoString(buf, ") THEN ");
++		get_rule_expr_paren(value, context, true, (Node *) expr);
++		appendStringInfo(buf, " ILIKE %s ELSE ", ascii);
++	}
++	appendStringInfoString(buf, "like_escape(system.main.prism_pg_icu_lower(");
++	get_rule_expr(value, context, true);
++	appendStringInfo(buf, ", %s), %s, chr(92))", quote_literal_cstr(name), quote_literal_cstr(lower_pattern));
++	if (ascii)
++		appendStringInfoString(buf, " END");
++	appendStringInfoChar(buf, ')');
++}
++#endif
+diff --git a/src/vendor/prism_percentile.inc b/src/vendor/prism_percentile.inc
+new file mode 100644
+index 0000000..244a876
+--- /dev/null
++++ b/src/vendor/prism_percentile.inc
+@@ -0,0 +1,131 @@
++/* Shared by the PostgreSQL 18 and 19 deparsers. Prism has already bound and
++ * validated the input type, sort operator, and literal direct arguments. */
++static void
++prism_print_fraction(StringInfo buf, Datum value, bool isnull)
++{
++	char text[DOUBLE_SHORTEST_DECIMAL_LEN];
++
++	if (isnull)
++	{
++		appendStringInfoString(buf, "NULL::DOUBLE");
++		return;
++	}
++	double_to_shortest_decimal_buf(DatumGetFloat8(value), text);
++	appendStringInfo(buf, "'%s'::DOUBLE", text);
++}
++
++static void
++prism_print_fraction_array(StringInfo buf, Const *constant)
++{
++	Datum *items;
++	bool *nulls;
++	int count;
++
++	if (constant->constisnull)
++	{
++		appendStringInfoString(buf, "NULL::DOUBLE[]");
++		return;
++	}
++	deconstruct_array_builtin(DatumGetArrayTypeP(constant->constvalue), FLOAT8OID, &items, &nulls, &count);
++	appendStringInfoChar(buf, '[');
++	for (int i = 0; i < count; ++i)
++	{
++		if (i)
++			appendStringInfoString(buf, ", ");
++		prism_print_fraction(buf, items[i], nulls[i]);
++	}
++	appendStringInfoString(buf, "]::DOUBLE[]");
++}
++
++/* Identical list-aggregates are shared by DuckDB even when projections
++ * extract different elements from the list. Collect fractions in target
++ * order so each emitted instance has identical arguments and FILTER. */
++static List *
++prism_projected_fractions(Aggref *agg, List *targetlist)
++{
++	List *fractions = NIL;
++	ListCell *cell;
++
++	foreach(cell, targetlist)
++	{
++		TargetEntry *entry = lfirst_node(TargetEntry, cell);
++		Aggref *other;
++		Node *fraction;
++
++		if (!IsA(entry->expr, Aggref))
++			continue;
++		other = castNode(Aggref, entry->expr);
++		if (other->aggfnoid != agg->aggfnoid || !equal(other->args, agg->args) ||
++			!equal(other->aggorder, agg->aggorder) || !equal(other->aggfilter, agg->aggfilter))
++			continue;
++		fraction = linitial(other->aggdirectargs);
++		if (IsA(fraction, Const) && !list_member(fractions, fraction))
++			fractions = lappend(fractions, fraction);
++	}
++	return fractions;
++}
++
++static void
++prism_percentile(Aggref *agg, deparse_context *context)
++{
++	StringInfo buf = context->buf;
++	Node *ordered = (Node *) linitial_node(TargetEntry, agg->args)->expr;
++	bool continuous = agg->aggfnoid == F_PERCENTILE_CONT_FLOAT8_FLOAT8;
++	Node *value = continuous ? linitial(castNode(FuncExpr, ordered)->args) : ordered;
++	Const *fraction = linitial_node(Const, agg->aggdirectargs);
++	Oid type = exprType(value);
++	Oid greater;
++	bool array = agg->aggfnoid == F_PERCENTILE_DISC__FLOAT8_ANYELEMENT;
++	List *fractions = (array || continuous) ? NIL : prism_projected_fractions(agg, context->targetList);
++	int index = 0;
++
++	get_sort_group_operators(exprType(ordered), true, false, true, NULL, NULL, &greater, NULL);
++	appendStringInfoString(buf, continuous ? "(system.main.prism_pg_continuous_" : "(system.main.prism_pg_discrete_");
++	if (type == NUMERICOID)
++	{
++		int typmod = exprTypmod(value) - VARHDRSZ;
++		int width = typmod >> 16;
++		int scale = typmod & 0x7ff;
++
++		appendStringInfo(buf, "decimal%d_%d(", width <= 18 ? 18 : 38, scale);
++	}
++	else
++		appendStringInfo(buf, "%s(", type == INT2OID ? "int2" : type == INT4OID ? "int4" : "int8");
++
++	get_rule_expr(value, context, true);
++	appendStringInfoString(buf, ", ");
++	if (array)
++		prism_print_fraction_array(buf, fraction);
++	else if (list_length(fractions) > 1 && list_member(fractions, fraction))
++	{
++		ListCell *cell;
++		int i = 0;
++
++		appendStringInfoChar(buf, '[');
++		foreach(cell, fractions)
++		{
++			Const *item = lfirst_node(Const, cell);
++
++			if (i)
++				appendStringInfoString(buf, ", ");
++			prism_print_fraction(buf, item->constvalue, item->constisnull);
++			if (equal(item, fraction))
++				index = i + 1;
++			++i;
++		}
++		appendStringInfoString(buf, "]::DOUBLE[]");
++	}
++	else
++		prism_print_fraction(buf, fraction->constvalue, fraction->constisnull);
++	appendStringInfoString(buf, linitial_node(SortGroupClause, agg->aggorder)->sortop == greater ?
++						   ", true)" : ", false)");
++	if (agg->aggfilter)
++	{
++		appendStringInfoString(buf, " FILTER (WHERE ");
++		get_rule_expr((Node *) agg->aggfilter, context, false);
++		appendStringInfoChar(buf, ')');
++	}
++	appendStringInfoChar(buf, ')');
++	if (index)
++		appendStringInfo(buf, "[%d]", index);
++}

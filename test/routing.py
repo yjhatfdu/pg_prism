@@ -19,8 +19,9 @@ def route_test(node):
     def assert_remote(plan, *sql_parts):
         assert "Custom Scan (PrismMirrorScan)" in plan and MIRROR in plan, plan
         assert "(never executed)" in plan, plan
-        sql = next(line for line in plan.splitlines() if "Mirror SQL:" in line)
-        assert all(part in sql for part in sql_parts), (sql, sql_parts)
+        if sql_parts:
+            sql = next((line for line in plan.splitlines() if "Mirror SQL:" in line), "")
+            assert all(part in sql for part in sql_parts), (plan, sql_parts)
         assert "token=" not in plan and "/*prism:" not in plan, plan
 
     def compare(label, query, pushdown=()):
@@ -36,6 +37,13 @@ def route_test(node):
         else:
             assert MIRROR not in explain, (label, explain)
         print(f"{label}: {'mirror' if pushdown else 'PG fallback'}", flush=True)
+
+    def compare_report(query, *sql_parts, setup=""):
+        strict = setup + "SET prism.require_mirror=on; "
+        native = node.pg(setup + query)
+        mirror = node.pg(strict + query)
+        assert mirror == native, (query, mirror, native)
+        assert_remote(node.pg(strict + EXPLAIN + query), *sql_parts)
 
     def describe(options, query):
         return node.pg(f"{options};\n{query}\n\\gdesc\n")
@@ -70,6 +78,10 @@ def route_test(node):
             CREATE TABLE customers(id integer PRIMARY KEY, region integer);
             CREATE TABLE divisions(id integer PRIMARY KEY, a2 smallint, a4 integer, a8 bigint,
                                    b2 smallint, b4 integer, b8 bigint);
+            CREATE TABLE fees(id integer PRIMARY KEY, fee_time timestamp,
+                              fee_time_tz timestamptz, total_cost numeric(12,4));
+            CREATE TABLE percentile_fees(id integer PRIMARY KEY, dept integer, cost numeric(12,4),
+                                          wide numeric(30,6), units smallint);
             CREATE TABLE heap_only(id integer PRIMARY KEY, flag integer);
             CREATE SCHEMA branch;
             CREATE TABLE branch.sales(id bigint PRIMARY KEY, amount bigint);
@@ -87,15 +99,30 @@ def route_test(node):
                 (7,32767,2147483647,9223372036854775807,1,1,1),
                 (8,-32768,-2147483648,-9223372036854775808,-1,-1,-1),
                 (9,5,5,5,0,0,0);
+            INSERT INTO fees VALUES
+                (1, '2024-01-31 23:59:59.999999', '2024-02-01 00:00:00+00', 1.2500),
+                (2, '2024-02-01 00:00:00', '2024-11-03 08:30:00+00', 2.5000),
+                (3, '2024-02-29 12:00:00', '2024-11-03 09:30:00+00', 3.1250),
+                (4, '1969-12-31 23:59:59.999999', '2024-03-10 10:02:03.987654+00', -4.5050),
+                (5, NULL, NULL, NULL),
+                (6, 'infinity', 'infinity', 6.0000),
+                (7, '-infinity', '-infinity', 7.0000);
+            INSERT INTO percentile_fees
+            SELECT id,id%4,id,
+                   (1000000000000000000000.001+id*0.000001)*(CASE WHEN id%2=0 THEN 1 ELSE -1 END),id
+            FROM generate_series(1,50) AS s(id);
+            INSERT INTO percentile_fees VALUES (51,NULL,NULL,NULL,NULL);
             BEGIN;
             SELECT prism.create_mirror('sales');
             SELECT prism.create_mirror('customers');
             SELECT prism.create_mirror('branch.sales');
             SELECT prism.create_mirror('divisions');
+            SELECT prism.create_mirror('fees');
+            SELECT prism.create_mirror('percentile_fees');
             COMMIT;
             GRANT SELECT (id,customer) ON sales TO analyst;
         """)
-        wait_for(lambda: node.pg("SELECT count(*) FROM prism.status WHERE state='ready'"), "4")
+        wait_for(lambda: node.pg("SELECT count(*) FROM prism.status WHERE state='ready'"), "6")
         assert "PrismMirrorScan" not in node.pg(EXPLAIN + "SELECT count(*) FROM sales;")
 
         compare("projection, filter, order, offset and limit",
@@ -108,7 +135,171 @@ def route_test(node):
                 "SELECT customer,count(*) AS n,sum(amount) AS total,min(id),max(id) FROM sales "
                 "GROUP BY customer HAVING count(*) >= 1 ORDER BY customer NULLS FIRST",
                 ("GROUP BY", "HAVING", "NULLS FIRST"))
+        monthly = ("SELECT date_trunc('month', fee_time)::date AS fee_month, count(*) AS detail_rows, "
+                   "sum(total_cost) AS total_amount FROM fees GROUP BY 1 ORDER BY 1 NULLS LAST")
+        compare("monthly grouping with timestamp-to-date cast", monthly, ("date_trunc(", "GROUP BY"))
+        assert describe("SET prism.require_mirror=on", monthly).splitlines() == [
+            "fee_month|date", "detail_rows|bigint", "total_amount|numeric"
+        ]
+        zoned = "SELECT fee_time_tz::date FROM fees WHERE id=1"
+        los_angeles = "SET TimeZone='America/Los_Angeles'; "
+        assert node.pg(los_angeles + zoned) == "2024-01-31"
+        compare_report(zoned, setup=los_angeles)
+        compare_report("SELECT id, fee_time_tz::timestamp, fee_time::timestamptz, "
+                       "fee_time::date::timestamptz, fee_time_tz AT TIME ZONE 'Asia/Shanghai', "
+                       "date_trunc('hour',fee_time_tz), date_trunc('week',fee_time_tz), "
+                       "date_trunc('day',fee_time_tz,'Asia/Shanghai'), "
+                       "extract(dow FROM fee_time_tz) FROM fees ORDER BY id", setup=los_angeles)
+        compare_report("""SELECT id,to_char(fee_time_tz,'YYYY-MM-DD"T"HH24:MI:SS.MS'),
+                           to_char(fee_time,'IYYY-IW-ID Dy Mon HH12:MI:SS.US AM')
+                           FROM fees ORDER BY id""", setup=los_angeles)
+        compare_report("SELECT id,fee_time_tz::date,fee_time::timestamptz, "
+                       "date_trunc('hour',fee_time_tz),date_trunc('day',fee_time_tz), "
+                       "to_char(fee_time_tz,'YYYY-FMMM-FMDD FMHH24:MI FMDay FMMonth'), "
+                       "extract(month FROM fee_time_tz) FROM fees ORDER BY id",
+                       setup="SET TimeZone='Asia/Kolkata'; ")
+        compare_report("SELECT id,to_char(fee_time,''),to_char(fee_time,'YYY-YY'),"
+                       "to_char(CASE WHEN id=1 THEN TIMESTAMP '0001-01-02 BC' ELSE fee_time END, "
+                       "'YYYY IYYY-IW-ID') FROM fees ORDER BY id", "make_timestamp(", "isoyear(")
+        tz_prepare = ("SET plan_cache_mode=force_generic_plan; PREPARE local_dates AS "
+                      "SELECT fee_time_tz::date,to_char(fee_time_tz,'HH24:MI') FROM fees WHERE id=1; ")
+        tz_execute = (los_angeles + "EXECUTE local_dates; "
+                      "SET TimeZone='Asia/Shanghai'; EXECUTE local_dates;")
+        assert node.pg("SET prism.require_mirror=on; " + tz_prepare + tz_execute) == node.pg(tz_prepare + tz_execute)
         compare("distinct aggregate", "SELECT count(DISTINCT customer) FROM sales", ("count(DISTINCT",))
+        compare_report("SELECT count(DISTINCT (customer,active)), "
+                       "count(DISTINCT (NULL::integer,NULL::text)) FILTER (WHERE id>0) FROM sales",
+                       "count(DISTINCT", "FILTER")
+        for grouping in ("ROLLUP(customer,active)", "CUBE(customer,active)",
+                         "GROUPING SETS ((customer,active),(customer),(),(customer))"):
+            compare_report("SELECT customer,active,grouping(customer,active),count(*) FROM sales "
+                           f"GROUP BY {grouping} ORDER BY 3,1,2", "GROUPING", grouping.split("(")[0].strip())
+        compare_report("SELECT grouping(customer),count(*) FROM sales "
+                       "GROUP BY DISTINCT GROUPING SETS ((customer),(),(customer)) ORDER BY 1,2",
+                       "GROUPING SETS")
+        compare_report("SELECT grouping(customer),count(*) FROM sales WHERE id<0 "
+                       "GROUP BY ROLLUP(customer) ORDER BY 1", "ROLLUP")
+        compare_report('SELECT DISTINCT ON (customer) customer,id FROM sales '
+                       'ORDER BY customer,amount DESC NULLS LAST,memo COLLATE "C",id',
+                       "DISTINCT ON", 'COLLATE "C"')
+        compare_report("SELECT count(*) AS n FROM sales GROUP BY customer ORDER BY n FETCH FIRST 1 ROW WITH TIES",
+                       "QUALIFY rank()")
+        compare_report("SELECT id,sum(total_cost) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) "
+                       "FROM fees ORDER BY id", "ROWS BETWEEN")
+        compare_report("WITH m AS (SELECT date_trunc('month', fee_time)::date AS month, "
+                       "sum(total_cost) AS amount FROM fees WHERE id<5 GROUP BY 1) "
+                       "SELECT month,sum(amount) OVER (ORDER BY month ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) "
+                       "FROM m ORDER BY month", "ROWS BETWEEN")
+        compare_report("SELECT round(avg(-total_cost),2),round(avg(id),-1),"
+                       "round(avg(total_cost) FILTER (WHERE id<0),2),round(avg(total_cost),NULL) "
+                       "FROM fees WHERE id=3", "prism_scale", "sum(", "count(")
+        compare_report("WITH s AS (SELECT (100000000000000.0000 + "
+                       "CASE id WHEN 2 THEN 0.0001 ELSE 0.0000 END)::numeric(19,4) AS x FROM sales WHERE id<3) "
+                       "SELECT stddev_samp(x),stddev_samp(x) FILTER (WHERE x=100000000000000.0000) FROM s",
+                       "prism_squares")
+        compare_report("SELECT stddev_samp(total_cost),stddev_samp(total_cost) FILTER (WHERE id<0) "
+                       "FROM fees", "prism_squares", "FILTER")
+        compare_report("SELECT id,count(*) FROM fees WHERE id<=4 GROUP BY id "
+                       "HAVING (round(avg(total_cost) FILTER (WHERE id>1),2)=3.13 "
+                       "OR round(avg(total_cost) FILTER (WHERE id>1),2)=-4.51) "
+                       "AND round(avg(id),-1)=0 ORDER BY id",
+                       "HAVING", "prism_pg_numeric", "FILTER")
+        discrete = "SELECT percentile_disc(.14) WITHIN GROUP (ORDER BY cost) FROM percentile_fees"
+        assert node.pg(discrete) == "8.0000"
+        compare_report(discrete, "prism_pg_discrete_decimal18_4")
+        multiple = ("SELECT dept,percentile_disc(.50) WITHIN GROUP (ORDER BY cost) AS p50,"
+                    "percentile_disc(.95) WITHIN GROUP (ORDER BY cost) AS p95,"
+                    "percentile_disc(.99) WITHIN GROUP (ORDER BY cost) AS p99 "
+                    "FROM percentile_fees GROUP BY dept ORDER BY p95,dept")
+        compare_report(multiple, "::DOUBLE[], false))[1]", "::DOUBLE[], false))[3]")
+        pct_plan = node.pg("SET prism.require_mirror=on; " + EXPLAIN + multiple)
+        aggregate_lines = [line for line in pct_plan.splitlines() if "Aggregates:" in line]
+        assert sum(line.count("prism_pg_discrete_decimal18_4(") for line in aggregate_lines) == 1, pct_plan
+        compare_report("SELECT percentile_disc(ARRAY[.99,.14,NULL,.95,.14,0,1]) "
+                       "WITHIN GROUP (ORDER BY wide DESC) FILTER (WHERE wide < 0), "
+                       "percentile_disc(ARRAY[0,.14,1]) WITHIN GROUP (ORDER BY units) FROM percentile_fees",
+                       "prism_pg_discrete_decimal38_6", "prism_pg_discrete_int2", "FILTER")
+        for where in ("", " WHERE false"):
+            compare_report("SELECT percentile_disc(ARRAY[]::float8[]) WITHIN GROUP (ORDER BY cost), "
+                           "percentile_disc(NULL::float8[]) WITHIN GROUP (ORDER BY cost), "
+                           "percentile_disc(NULL::float8) WITHIN GROUP (ORDER BY cost) "
+                           "FROM percentile_fees" + where, "prism_pg_discrete_decimal18_4")
+        compare_report("SELECT percentile_disc(1) WITHIN GROUP (ORDER BY id), "
+                       "percentile_disc(0) WITHIN GROUP (ORDER BY id DESC) FROM sales",
+                       "prism_pg_discrete_int8")
+        compare_report("SELECT dept,percentile_cont(.95) WITHIN GROUP (ORDER BY cost), "
+                       "percentile_cont(.14) WITHIN GROUP (ORDER BY wide DESC) FILTER (WHERE wide<0), "
+                       "percentile_cont(.63) WITHIN GROUP (ORDER BY units), "
+                       "percentile_cont(NULL) WITHIN GROUP (ORDER BY cost) FROM percentile_fees "
+                       "GROUP BY dept ORDER BY dept", "prism_pg_continuous_decimal18_4",
+                       "prism_pg_continuous_decimal38_6", "prism_pg_continuous_int2", "FILTER")
+        compare_report("SELECT percentile_cont(.95) WITHIN GROUP (ORDER BY cost) FROM percentile_fees "
+                       "WHERE false", "prism_pg_continuous_decimal18_4")
+        compare_report("SELECT id,extract(dow FROM fee_time),extract(isodow FROM fee_time::date),"
+                       "to_char(fee_time,'YYYY-MM') FROM fees ORDER BY id", "date_part", "strftime")
+        compare_report("SELECT id,date_bin(INTERVAL '15 minutes',fee_time,TIMESTAMP '2000-01-01 00:07') "
+                       "FROM fees ORDER BY id", "prism_pg_date_bin")
+        compare_report("SELECT id,date_bin(INTERVAL '15 minutes',fee_time_tz,TIMESTAMPTZ '2000-01-01+00') "
+                       "FROM fees ORDER BY id", "prism_pg_date_bin_tz", setup=los_angeles)
+        compare_report("SELECT d::date,count(f.id) FROM generate_series(TIMESTAMP '2024-01-01',"
+                       "TIMESTAMP '2024-04-01',INTERVAL '1 month') s(d) "
+                       "LEFT JOIN fees f ON date_trunc('month',f.fee_time)=d GROUP BY 1 ORDER BY 1",
+                       "generate_series", "LEFT JOIN")
+        compare_report("SELECT s.d,s.n,count(f.id) FROM generate_series(TIMESTAMPTZ '2024-03-08 03:00-08',"
+                       "TIMESTAMPTZ '2024-03-12 04:00-07',INTERVAL '1 day','America/Los_Angeles')"
+                       " WITH ORDINALITY s(d,n) LEFT JOIN fees f ON date_trunc('day',f.fee_time_tz)=s.d"
+                       " GROUP BY 1,2 ORDER BY 2", setup=los_angeles)
+        compare_report(r"""SELECT id, (CASE id WHEN 1 THEN 'Äx' WHEN 2 THEN 'äx' ELSE 'a%' END
+                          COLLATE "C") ILIKE 'ä_', memo COLLATE "C" NOT ILIKE 'L%' ESCAPE '',
+                          'A%' COLLATE "C" ILIKE 'a!%' ESCAPE '!',
+                          'a%' COLLATE "C" ILIKE 'aA%' ESCAPE 'A',
+                          'A%' COLLATE "C" ILIKE 'a\%',
+                          'aXb' COLLATE "C" ILIKE 'a.b',
+                          (memo || chr(10)) COLLATE "C" ILIKE 'first_' FROM sales ORDER BY id""",
+                       "regexp_full_match")
+        compare_report("""WITH m AS MATERIALIZED
+                       (SELECT id,CASE id WHEN 1 THEN 'K' WHEN 2 THEN 'K' ELSE memo END AS code FROM sales)
+                       SELECT id,code COLLATE "C" ILIKE 'k',code COLLATE "C" NOT ILIKE 'k' FROM m ORDER BY id""",
+                       "strlen(", "regexp_full_match")
+        node.pg("""DO $$
+                   BEGIN
+                       CREATE COLLATION prism_en (provider=icu,locale='en-US');
+                   EXCEPTION WHEN feature_not_supported THEN
+                       NULL;
+                   END $$;""")
+        if node.pg("SELECT to_regcollation('public.prism_en') IS NOT NULL") == "t":
+            node.pg("CREATE COLLATION prism_tr (provider=icu,locale='tr-TR');")
+            compare_report("""WITH labels AS (SELECT id,CASE id WHEN 1 THEN 'ΟΣ' WHEN 2 THEN 'ος'
+                               WHEN 3 THEN 'Äx' WHEN 4 THEN 'FIRST' ELSE 'a%' END AS label FROM sales)
+                               SELECT id,label COLLATE prism_en ILIKE 'ος',
+                               label COLLATE prism_en NOT ILIKE 'ä_',
+                               label COLLATE prism_en ILIKE 'first',
+                               label COLLATE prism_en ILIKE 'a!%' ESCAPE '!'
+                               FROM labels ORDER BY id""", "prism_pg_icu_lower", " ILIKE ", "like_escape")
+            compare_report("""SELECT id,(CASE id WHEN 1 THEN 'I' WHEN 2 THEN 'İ' ELSE memo END
+                               COLLATE prism_tr) ILIKE 'ı' FROM sales ORDER BY id""", "prism_pg_icu_lower")
+            icu_prepare = ("SET plan_cache_mode=force_generic_plan; PREPARE icu_match(text) AS "
+                           "SELECT id,memo COLLATE prism_en ILIKE $1 ESCAPE '!' FROM sales ORDER BY id; ")
+            icu_calls = "EXECUTE icu_match('F_RST'); EXECUTE icu_match(NULL); EXECUTE icu_match('f!_rst');"
+            assert node.pg("SET prism.require_mirror=on; " + icu_prepare + icu_calls) == node.pg(icu_prepare + icu_calls)
+        find_report = ('SET plan_cache_mode=force_generic_plan; PREPARE find_report(text) AS '
+                       'SELECT id,memo COLLATE "C" ILIKE $1 AS match FROM sales ORDER BY id; ')
+        calls = "EXECUTE find_report('f_rst'); EXECUTE find_report(NULL); EXECUTE find_report('%l%');"
+        assert node.pg("SET prism.require_mirror=on; " + find_report + calls) == node.pg(find_report + calls)
+        assert MIRROR in node.pg("SET prism.require_mirror=on; " + find_report + EXPLAIN + "EXECUTE find_report('f_rst');")
+        for unsupported in (
+            "SELECT to_char(fee_time,'TMMonth') FROM fees",
+            "SELECT id%2,count(*) FROM fees GROUP BY 1 HAVING stddev_samp(total_cost)>0",
+            "SELECT id,sum(total_cost) OVER (ORDER BY id RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) FROM fees",
+            "SELECT id FROM sales ORDER BY id FETCH FIRST 1 ROW WITH TIES",
+            "SELECT count(*) FROM sales GROUP BY customer ORDER BY customer FETCH FIRST 1 ROW WITH TIES",
+            "SELECT count(*) AS n FROM sales GROUP BY customer ORDER BY n OFFSET 1 FETCH FIRST 1 ROW WITH TIES",
+            'SELECT id FROM sales WHERE memo COLLATE "C" ILIKE memo',
+            "SELECT percentile_cont(ARRAY[.5,.95]) WITHIN GROUP (ORDER BY cost) FROM percentile_fees",
+            "SELECT percentile_disc(random()) WITHIN GROUP (ORDER BY cost) FROM percentile_fees",
+            "SELECT percentile_disc('[2:3]={0,1}'::float8[]) WITHIN GROUP (ORDER BY cost) FROM percentile_fees",
+        ):
+            assert "PrismMirrorScan" not in node.pg("SET prism.enabled=on; EXPLAIN (COSTS OFF) " + unsupported)
         compare("widened integer sum", "SELECT sum(customer) FROM sales", ("sum(customer)",))
         compare("inner join and aggregate",
                 "SELECT c.region,count(*),sum(s.amount) FROM sales s JOIN customers c ON s.customer=c.id "
@@ -118,6 +309,81 @@ def route_test(node):
                 ("LEFT JOIN",))
         compare("join with an unmirrored relation",
                 "SELECT s.id,h.flag FROM sales s JOIN heap_only h ON s.customer=h.id ORDER BY s.id")
+        hybrid = ("SELECT h.id,h.flag,a.n,a.total,a.mean FROM heap_only h LEFT JOIN "
+                  "(SELECT customer,count(*) AS n,sum(amount) AS total,avg(amount) AS mean "
+                  "FROM sales WHERE id>1 GROUP BY customer) a "
+                  "ON h.id=a.customer AND a.n>0 AND a.total IS NOT NULL ORDER BY h.id")
+        hybrid_mode = ("SET prism.enabled=on; SET prism.cost_pg_units_per_ms=1; "
+                       "SET prism.cost_cold_startup_ms=0; SET prism.cost_warm_startup_ms=0; ")
+        expected = node.pg(hybrid)
+        assert node.pg(hybrid_mode + hybrid) == expected
+        hybrid_plan = node.pg(hybrid_mode + EXPLAIN + hybrid)
+        assert_remote(hybrid_plan, "GROUP BY", "struct_pack(", "WHERE")
+        assert "Join" in hybrid_plan and "heap_only" in hybrid_plan, hybrid_plan
+        assert "heap_only" not in next(line for line in hybrid_plan.splitlines() if "Mirror SQL:" in line)
+        hybrid_filtered = hybrid.replace("ORDER BY h.id", "WHERE a.total>10 ORDER BY h.id")
+        assert node.pg(hybrid_mode + hybrid_filtered) == node.pg(hybrid_filtered)
+        assert_remote(node.pg(hybrid_mode + EXPLAIN + hybrid_filtered), "WHERE", "HAVING")
+        unavailable = hybrid_mode + "SET prism.min_lsn='100/0'; "
+        assert node.pg(unavailable + hybrid) == expected
+        hybrid_fallback = node.pg(unavailable + EXPLAIN + hybrid)
+        assert "PrismMirrorScan" in hybrid_fallback and HEAP in hybrid_fallback, hybrid_fallback
+        reject("\\set VERBOSITY verbose\nSET prism.require_mirror=on; " + hybrid, "55000")
+        auto_hybrid = ("SELECT h.id,h.flag,count(s.amount),sum(s.amount),avg(s.amount) "
+                       "FROM heap_only h JOIN sales s ON h.id=s.customer "
+                       "WHERE s.id>1 AND h.flag>=1 GROUP BY h.id ORDER BY 1")
+        assert node.pg(hybrid_mode + auto_hybrid) == node.pg(auto_hybrid)
+        auto_plan = node.pg(hybrid_mode + EXPLAIN + auto_hybrid)
+        assert_remote(auto_plan, "GROUP BY", "struct_pack(", "WHERE")
+        assert "heap_only" in auto_plan, auto_plan
+        assert node.pg(unavailable + auto_hybrid) == node.pg(auto_hybrid)
+        merge_needed = ("SELECT h.flag,count(*) FROM sales s JOIN heap_only h ON h.id=s.customer "
+                        "GROUP BY h.flag ORDER BY h.flag")
+        assert "PrismMirrorScan" not in node.pg(hybrid_mode + EXPLAIN + merge_needed)
+        hybrid_cache = ("SET plan_cache_mode=force_generic_plan; PREPARE dept_report AS "
+                        + auto_hybrid.replace("GROUP BY h.id", "GROUP BY h.id,h.flag") + "; ")
+        replanned = node.pg(hybrid_mode + hybrid_cache
+                            + EXPLAIN + "EXECUTE dept_report; "
+                            + "ALTER TABLE heap_only DROP CONSTRAINT heap_only_pkey; "
+                            + EXPLAIN + "EXECUTE dept_report; "
+                            + "ALTER TABLE heap_only ADD PRIMARY KEY (id);")
+        assert replanned.count(MIRROR) == 1, replanned
+        node.pg("CREATE ROLE hybrid_reader; GRANT prism_analytics TO hybrid_reader;"
+                "GRANT SELECT ON sales TO hybrid_reader;")
+        reject(hybrid_mode + "SET ROLE hybrid_reader; " + auto_hybrid, "permission denied for table heap_only")
+        node.pg("GRANT SELECT ON heap_only TO hybrid_reader;")
+        assert node.pg(hybrid_mode + "SET ROLE hybrid_reader; " + auto_hybrid) == node.pg(auto_hybrid)
+        node.pg("CREATE TABLE memo_lookup(code varchar(80) PRIMARY KEY, label text); "
+                "INSERT INTO memo_lookup VALUES ('first','duplicate'),('O''Reilly','duplicate'),('unused','empty');")
+        text_hybrid = ("SELECT d.code,d.label,sum(s.amount) FROM sales s JOIN memo_lookup d ON s.memo=d.code "
+                       "GROUP BY d.code ORDER BY d.code")
+        assert node.pg(hybrid_mode + text_hybrid) == node.pg(text_hybrid)
+        assert_remote(node.pg(hybrid_mode + EXPLAIN + text_hybrid), "GROUP BY")
+        scalar_hybrid = (
+            "SELECT f.customer,(SELECT h.flag FROM heap_only h WHERE h.id=f.customer) AS flag,"
+            "count(*),sum(f.amount) FROM sales f GROUP BY f.customer ORDER BY 1 NULLS LAST"
+        )
+        assert node.pg(hybrid_mode + scalar_hybrid) == node.pg(scalar_hybrid)
+        scalar_plan = node.pg(hybrid_mode + EXPLAIN + scalar_hybrid)
+        assert_remote(scalar_plan, "GROUP BY")
+        assert "SubPlan" in scalar_plan and "heap_only" in scalar_plan, scalar_plan
+        assert "heap_only" not in next(line for line in scalar_plan.splitlines() if "Mirror SQL:" in line)
+        assert node.pg(unavailable + scalar_hybrid) == node.pg(scalar_hybrid)
+        scalar_hidden_key = scalar_hybrid.replace("SELECT f.customer,", "SELECT ", 1).replace(
+            "ORDER BY 1", "ORDER BY f.customer"
+        )
+        assert node.pg(hybrid_mode + scalar_hidden_key) == node.pg(scalar_hidden_key)
+        assert_remote(node.pg(hybrid_mode + EXPLAIN + scalar_hidden_key), "GROUP BY")
+        reject("\\set VERBOSITY verbose\nSET prism.require_mirror=on; " + scalar_hybrid, "55000")
+
+        node.pg("CREATE TABLE duplicate_dict(id integer, flag integer); "
+                "INSERT INTO duplicate_dict VALUES (1,10),(1,20); VACUUM ANALYZE duplicate_dict;")
+        duplicate_lookup = scalar_hybrid.replace("heap_only", "duplicate_dict")
+        planned = node.pg(hybrid_mode + "EXPLAIN (VERBOSE, COSTS OFF) " + duplicate_lookup)
+        assert "PrismMirrorScan" in planned and "SubPlan" in planned, planned
+        reject("\\set VERBOSITY verbose\n" + duplicate_lookup, "21000")
+        reject("\\set VERBOSITY verbose\n" + hybrid_mode + duplicate_lookup, "21000")
+        print("PASS: hybrid aggregates, PostgreSQL join, permissions, cached plan, and freshness fallback", flush=True)
         compare("CTE", "WITH grouped AS (SELECT customer,count(*) AS n FROM sales GROUP BY customer) "
                 "SELECT customer,n FROM grouped ORDER BY customer NULLS FIRST", ("WITH", "GROUP BY"))
         compare("window", "SELECT id,row_number() OVER (PARTITION BY customer ORDER BY id) FROM sales ORDER BY id",
@@ -258,6 +524,23 @@ def route_test(node):
                           + EXPLAIN + "EXECUTE report;")
         assert MIRROR in removed and HEAP in removed, removed
         assert removed.count("Custom Scan (PrismMirrorScan)") == 2, removed
+        node.pg("CREATE TABLE percentile_budget(id integer PRIMARY KEY); "
+                "INSERT INTO percentile_budget SELECT i FROM generate_series(1,180000) s(i); "
+                "SELECT prism.create_mirror('percentile_budget');")
+        wait_for(lambda: node.pg("SELECT state FROM prism.status WHERE source='percentile_budget'::regclass"),
+                 "ready")
+        budget_query = "SELECT percentile_disc(.95) WITHIN GROUP (ORDER BY id) FROM percentile_budget;"
+        compare_report(budget_query, "prism_pg_discrete_int4")
+        expected = node.pg(budget_query)
+        node.pg("ALTER SYSTEM SET prism.percentile_memory = '1MB'; SELECT pg_reload_conf();")
+        args = [node.bindir / "psql", "-XAtq", "-vON_ERROR_STOP=1", *node.connection, "-d", "postgres"]
+        wait_for(lambda: run(args, strict + budget_query, check=False).returncode != 0, True)
+        reject("\\set VERBOSITY verbose\n" + strict + budget_query, "55000")
+        assert node.pg("SET prism.enabled=on; " + budget_query) == expected
+        assert node.pg(strict + discrete) == "8.0000"
+        node.pg("ALTER SYSTEM RESET prism.percentile_memory; SELECT pg_reload_conf();")
+        wait_for(lambda: run(args, strict + budget_query, check=False).returncode == 0, True)
+        print("PASS: exact percentile rank, shared state, and memory fallback", flush=True)
     except Exception:
         if node.log.exists():
             print("\n".join(node.log.read_text().splitlines()[-28:]))
