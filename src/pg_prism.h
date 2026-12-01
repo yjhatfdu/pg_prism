@@ -3,6 +3,7 @@
 
 #include "access/xlogdefs.h"
 #include "lib/stringinfo.h"
+#include "nodes/parsenodes.h"
 #include "nodes/pg_list.h"
 #include "storage/relfilelocator.h"
 #include "utils/relcache.h"
@@ -83,6 +84,7 @@ extern bool prism_directory_is_default;
 extern char *prism_extension_directory;
 extern int prism_poll_ms;
 extern int prism_duckdb_threads;
+extern int prism_percentile_memory_mb;
 extern int prism_batch_rows;
 extern int prism_flush_ms;
 extern bool prism_flush_at_wal_end;
@@ -103,6 +105,8 @@ extern void prism_finish_local_rebuild(Oid source);
 extern const char *prism_read_credentials(const List *sources, int max_lag_bytes, XLogRecPtr min_lsn,
                                           PrismReadCredentials *credentials);
 extern bool prism_sources_known(const List *sources);
+extern Query *prism_group_before_join(Query *query, Index fact_rti, Index dictionary_rti);
+extern Query *prism_group_before_scalar_lookup(Query *query, Index fact_rti);
 extern bool prism_database_is_configured(void);
 extern bool prism_automatic_databases(void);
 extern int prism_connect_worker(Datum arg);

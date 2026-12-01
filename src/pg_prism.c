@@ -76,6 +76,7 @@ bool prism_directory_is_default;
 char *prism_extension_directory;
 int prism_poll_ms;
 int prism_duckdb_threads;
+int prism_percentile_memory_mb;
 int prism_batch_rows;
 int prism_flush_ms;
 bool prism_flush_at_wal_end;
@@ -744,6 +745,9 @@ _PG_init(void)
                             NULL, &prism_quack_port, 0, 0, 65535, PGC_POSTMASTER, 0, NULL, NULL, NULL);
     DefineCustomIntVariable("prism.duckdb_threads", "DuckDB thread count per mirror worker, or 0 for DuckDB's default.",
                             NULL, &prism_duckdb_threads, 0, 0, PG_INT32_MAX, PGC_SIGHUP, 0, NULL, NULL, NULL);
+    DefineCustomIntVariable("prism.percentile_memory", "Maximum additional memory for exact percentile states per mirror worker.",
+                            NULL, &prism_percentile_memory_mb, 256, 1, PG_INT32_MAX, PGC_SIGHUP,
+                            GUC_UNIT_MB, NULL, NULL, NULL);
     DefineCustomIntVariable("prism.poll_ms", "Delay while waiting for configuration or WAL.",
                             NULL, &prism_poll_ms, 100, 10, 10000, PGC_POSTMASTER, GUC_UNIT_MS, NULL, NULL, NULL);
     DefineCustomIntVariable("prism.batch_rows", "Distinct pending keys that trigger a CDC flush.",

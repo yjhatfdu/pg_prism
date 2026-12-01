@@ -37,6 +37,24 @@ When an uncorrelated scalar `InitPlan` repeatedly fetches heap tuples through a 
 
 Estimation runs locally. Regular planning and cost comparisons need no Quack `EXPLAIN`. PostgreSQL caches prepared-statement plans, and custom plans can choose a path using the bound values. The first mirror access and changes to session cost settings invalidate cached decisions. An explicit `EXPLAIN` can still show the DuckDB operator tree. [Cost routing regression](../test/cost_routing.py)
 
+### Join mirror aggregates to a PostgreSQL lookup table (experimental)
+
+With `prism.enabled` on, PostgreSQL can use the mirror for an independent, single-table grouped subquery and perform the outer join itself. PostgreSQL keeps the native subquery path and compares costs including the transfer of aggregate rows. The outer join can reuse those rows when it rescans the subquery. If the mirror is unavailable before its first row, PostgreSQL can produce the subquery's result from the native path.
+
+```sql
+SELECT d.id, d.name, f.total
+FROM (
+    SELECT dept_id, SUM(cost) AS total
+    FROM fee_detail
+    GROUP BY dept_id
+) f
+JOIN dept_dict d ON d.id = f.dept_id;
+```
+
+Prism can also generate a candidate for a direct two-table `INNER JOIN` when integer, UUID, or deterministic text equality keys cover the lookup table's primary key and `GROUP BY` includes that primary key. The rewrite supports `COUNT(*)`, `COUNT(column)`, and `SUM/AVG` over `bigint` or `numeric`. Prism compares the estimated cost of the resulting plan with the native plan. Groups that may combine multiple lookup keys, such as groups by a display label, use the native plan. Strict mirror mode requires every source to use a mirror. [Hybrid routing regression](../test/routing.py)
+
+A scalar lookup in the select list can be written at the same level as the aggregate. When the lookup references only grouping keys, Prism can generate a candidate that performs the mirror aggregate before looking up each group in PostgreSQL. An empty lookup returns `NULL`, and a lookup with multiple rows raises the usual PostgreSQL scalar subquery error.
+
 ### Bind driver parameters
 
 Use the driver's parameter binding API. SQL `PREPARE/EXECUTE`, the extended query protocol, and PostgreSQL generic and custom plans share the same path. Prism converts the bound values at each execution. Tested parameter types include Boolean, integer, `numeric`, `text`, `varchar`, and UUID. The bound expressions must satisfy the pushdown rules.
@@ -80,7 +98,7 @@ In preferred mode, Prism can use the native plan if the mirror is unavailable or
 
 ## pg_duckdb integration
 
-Prism checks the bound query tree, the availability of every table's mirror, and known cross-engine semantic differences. Read-only candidates reuse pg_duckdb statement checks and `pgduckdb_get_querydef()`. The shared deparser handles compatible PostgreSQL built-in functions, arithmetic, aggregates, and window expressions, then DuckDB binds the generated SQL. A binding failure or incompatible return type causes fallback or an error according to the read mode. User-defined functions and functions depending on PostgreSQL session state run in PostgreSQL.
+Prism checks the bound query tree, the availability of every table's mirror, and known cross-engine semantic differences. Read-only candidates reuse pg_duckdb statement checks and `pgduckdb_get_querydef()`. The shared deparser handles compatible PostgreSQL built-in functions, arithmetic, aggregates, and window expressions, then DuckDB binds the generated SQL. A binding failure or incompatible return type causes fallback or an error according to the read mode. PostgreSQL handles user-defined functions and functions whose session semantics cannot be mapped.
 
 The adapter renders base relations as `prism_mirror.r_<oid>`. CTEs, subqueries, and aliases follow upstream scoping rules. The native plan retains source table and column permissions, dependencies, and a fallback path. At execution, Prism checks the schema, file identity, build state, and WAL position of all participating mirrors.
 
@@ -88,13 +106,27 @@ The adapter also reuses `DuckDBManager` connection management, `ExecuteQuery`, b
 
 Integer `/` runs as DuckDB `//` at the result width selected by PostgreSQL, whether `smallint`, `integer`, or `bigint`. Quotients truncate toward zero. Division by zero and overflow report PostgreSQL SQLSTATEs `22012` and `22003`, respectively.
 
-`AVG` used for sorting or comparison can run in the mirror for integer expressions and `numeric` columns with known precision and scale. Comparisons support averages and their addition, subtraction, and multiplication expressions in `HAVING` and scalar subqueries. DuckDB computes `SUM(x)` and the non-null `COUNT(x)`, then uses Prism's exact division function. The function chooses the scale using PostgreSQL 19 rules and rounds ties away from zero. If the sum exceeds `DECIMAL(38,s)` or the computed average cannot be stored exactly in `DECIMAL(38,24)`, mirror failure handling applies. [Mirror average implementation](../src/prism_numeric.c)
+`AVG` used for sorting or comparison can run in the mirror for integer expressions and `numeric` columns with known precision and scale. Comparisons support averages and their addition, subtraction, and multiplication expressions in `HAVING` and scalar subqueries, including comparisons on `HAVING ROUND(AVG(x), n)` with a constant scale. DuckDB computes `SUM(x)` and the non-null `COUNT(x)`, then uses Prism's exact division function. The function chooses the scale using PostgreSQL 19 rules and rounds ties away from zero. If the sum exceeds `DECIMAL(38,s)` or the computed average cannot be stored exactly in `DECIMAL(38,24)`, mirror failure handling applies. [Mirror average implementation](../src/prism_numeric.c)
+
+Common casts between dates and both timestamp types can run in the mirror, including grouping and sorting by `date_trunc('month', fee_time)::date`. Zoned casts and two-argument `date_trunc` use the execution-time `TimeZone` for IANA time zones. Zoned `date_trunc` supports year, quarter, month, week, day, hour, minute, and second. Explicit `AT TIME ZONE` and three-argument `date_trunc` support constant IANA region names and `UTC`.
 
 Supported date and time units for `EXTRACT` preserve PostgreSQL's numeric type and BC year values. Compatible three-argument `regexp_replace` uses the corresponding DuckDB function while preserving PostgreSQL's default newline matching. Expressions involving regex alternative ordering, engine-specific escapes, or locale can fall back depending on their semantics. [PostgreSQL pattern matching](https://www.postgresql.org/docs/19/functions-matching.html) · [DuckDB regular expressions](https://duckdb.org/docs/2.0/sql/functions/regular_expressions)
 
 Supported aggregates accept `FILTER (WHERE ...)` if the predicate passes expression validation. Each aggregate keeps its own predicate. For a split `AVG(x) FILTER (WHERE p)`, both `SUM(x)` and `COUNT(x)` use the same `FILTER (WHERE p)`. Check `Mirror SQL` in `EXPLAIN (VERBOSE)` for literal queries. [DuckDB aggregate filters](https://duckdb.org/docs/current/sql/query_syntax/filter)
 
-A change to a read mode switch invalidates cached PostgreSQL plans. Eligible parameterized queries retain the validated query tree. At execution, Prism substitutes typed constants and generates mirror SQL through the same upstream deparser. It rechecks mirror availability, permissions, and session state for existing plans. [Prism adapter patch](../patches/pg_duckdb-prism-executor.patch)
+Reports can use composite `COUNT(DISTINCT (a,b,…))`, `ROLLUP`, `CUBE`, `GROUPING SETS`, and `GROUPING()`. Window frames support nonnegative integer constants in `ROWS`. Rankings support `DISTINCT ON`, bytewise `COLLATE "C"` ordering, and a positive constant `FETCH FIRST … WITH TIES` on grouped reports ordered first by an aggregate. This form omits offsets, deduplication, and window functions. Prism computes `RANK()` over the complete sort key to keep rows tied at the cutoff.
+
+`to_char(timestamp, format)` and `to_char(timestamptz, format)` support common constant patterns, including `YYYY-MM`, `YYYY-MM-DD"T"HH24:MI:SS.MS`, ISO week dates, English month and weekday abbreviations, and some `FM` patterns. Zoned formatting uses the execution-time session time zone. PostgreSQL handles localized patterns such as `TMMonth`, zone abbreviations, and unsupported tokens. Text ordering still follows the routing checks for the query's collation. [PostgreSQL date formatting](https://www.postgresql.org/docs/19/functions-formatting.html)
+
+`date_bin` supports both timestamp types with a fixed positive stride and constant origin. `EXTRACT(DOW/ISODOW …)` supports dates and both timestamp types. `FROM generate_series(timestamp, timestamp, interval)` supports finite constant bounds and a positive step for left joins that fill gaps. Zoned overloads support constant bounds and steps with a consistent positive or negative direction, up to 4,096 timestamps. PostgreSQL computes those timestamps using the session or explicit zone, and DuckDB performs the joins and aggregates. [PostgreSQL date and time functions](https://www.postgresql.org/docs/19/functions-datetime.html)
+
+`ILIKE` and `NOT ILIKE` support constant or bound patterns and constant `ESCAPE` values. Under `"C"` case rules, patterns can use full regular expression matches. Builds against an ICU-enabled PostgreSQL SDK use the same ICU library for case conversion in the mirror for deterministic ICU collations, including the database default. PostgreSQL handles ICU matching with the standard packages, which are built without ICU. ASCII values and unescaped ASCII patterns can use DuckDB's native matcher when the case rules agree. PostgreSQL handles row-dependent patterns and other case rules.
+
+A top-level `ROUND(AVG(x), n)` with a constant scale uses PostgreSQL's exact division and rounding. `HAVING` comparisons on rounded averages of fixed-scale `numeric` columns or integer expressions use exact division in DuckDB and compare the rounded result there. For `STDDEV_SAMP(numeric(p,s))` with `p <= 19`, DuckDB can compute the count, sum, and sum of squares for PostgreSQL to finish the exact square root. PostgreSQL handles this aggregate in `HAVING`, ordering, and deduplication. DuckDB's group filter runs before the PostgreSQL finalization step.
+
+Top-level `percentile_disc` results support signed integers, exactly representable `numeric(p,s)`, constant fractions, and one-dimensional constant fraction arrays with a lower bound of 1. Scalar fractions over the same ordering expression, direction, and filter share one aggregate. `percentile_cont` supports the same integer and fixed-scale numeric inputs, a constant scalar fraction, and top-level results that are unused as sort keys. DuckDB selects the neighboring values and the PostgreSQL backend finishes the `double precision` interpolation. Both preserve ascending and descending ordering and aggregate `FILTER`. The reloadable `prism.percentile_memory` setting defaults to `256MB` per worker and covers concurrent state buffers and growth during merges. An allocation over the limit follows the mirror query failure rules. [PostgreSQL aggregate functions](https://www.postgresql.org/docs/19/functions-aggregate.html)
+
+A change to a read mode switch invalidates cached PostgreSQL plans. Eligible parameterized queries retain the validated query tree. At execution, Prism substitutes typed constants and generates mirror SQL through the same upstream deparser. Queries that depend on `TimeZone` also generate their SQL at execution. Prism rechecks mirror availability, permissions, and session state for existing plans. [Prism adapter patch](../patches/pg_duckdb-prism-executor.patch)
 
 ## Result checks on PostgreSQL 19.0
 
@@ -112,8 +144,9 @@ The routing check runs PostgreSQL, `duckdb.force_execution`, and `prism.enabled`
 | Representable exact numeric addition, subtraction, multiplication, and `SUM`, plus directly returned integer or `numeric` averages and `numeric` division | Shared DuckDB scans and aggregates, and PostgreSQL completes exact division where needed |
 | Fixed-precision `AVG(numeric)` in comparisons, including scalar subqueries | Shared DuckDB performs `SUM/COUNT`, exact division, and comparison |
 | These query shapes with bound quotes in strings, integers, exactly representable decimals, and NULLs | Shared DuckDB executes |
-| A mix of mirrored and unmirrored tables, including in nested CTEs | Fallback |
-| Integer `/`, user-defined functions, write CTEs, and colliding identifiers that differ only by case | Fallback |
+| A mirror aggregate joined with an unmirrored lookup table | Eligible queries can use a mirror aggregate and a PostgreSQL join |
+| Other queries combining mirrored and unmirrored tables | Fallback |
+| User-defined functions, write CTEs, and colliding identifiers that differ only by case | Fallback |
 
 Mirror selection depends on the mode, query shape, and runtime state. The application regression covers parameter binding, generic and custom plans, WAL waits, unavailability fallback, and required mode. [Application regression](../test/application.py)
 

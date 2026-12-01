@@ -1,7 +1,7 @@
 EXTENSION = pg_prism
 .DEFAULT_GOAL := all
 MODULE_big = pg_prism
-OBJS = src/pg_prism.o src/prism_worker.o src/prism_route.o src/prism_cost.o src/prism_explain.o src/prism_storage.o src/prism_numeric.o
+OBJS = src/pg_prism.o src/prism_worker.o src/prism_route.o src/prism_hybrid.o src/prism_cost.o src/prism_explain.o src/prism_storage.o src/prism_numeric.o src/prism_percentile.o
 DATA = sql/pg_prism--0.1.0.sql sql/pg_prism--0.1.0--0.1.1.sql \
        sql/pg_prism--0.1.1--0.1.2.sql sql/pg_prism--0.1.2--0.1.3.sql \
        sql/pg_prism--0.1.3--0.1.4.sql sql/pg_prism--0.1.4--0.1.5.sql \
@@ -88,9 +88,12 @@ endif
 endif
 
 PG_CPPFLAGS += -I$(DUCKDB_INCLUDEDIR) -DPRISM_RELEASE='"$(PRISM_RELEASE)"'
-SHLIB_LINK += -L$(DUCKDB_LIBDIR) -lduckdb -Wl,-rpath,$(DUCKDB_RPATH)
+PG_CXXFLAGS += -std=c++17
+prism_cxx_lib := $(if $(filter Darwin,$(HOST_OS)),-lc++,-lstdc++)
+SHLIB_LINK += -L$(DUCKDB_LIBDIR) -lduckdb $(prism_cxx_lib) $(ICU_LIBS) -Wl,-rpath,$(DUCKDB_RPATH)
 
 include $(PGXS)
+override BITCODE_CXXFLAGS += -std=c++17
 
 prism_build_config := $(CURDIR)/.prism-build/active-sdk
 prism_sdk := $(PGXS)|$(pg_sdk_version)|$(MANAGED_DEPS)|$(DUCKDB_INCLUDEDIR)|$(DUCKDB_LIBDIR)
@@ -104,6 +107,10 @@ src/pg_prism.o: VERSION
 src/prism_route.o src/prism_explain.o: src/prism_explain.h
 src/prism_route.o src/prism_cost.o: src/prism_cost.h
 src/prism_numeric.o src/prism_worker.o: src/prism_numeric.h
+src/prism_percentile.o src/prism_worker.o src/prism_percentile.bc src/prism_worker.bc: src/prism_percentile.h
+# On case-insensitive filesystems, -I. makes the release VERSION file
+# shadow the C++ standard library's <version> header.
+src/prism_percentile.o src/prism_percentile.bc: override CPPFLAGS := $(filter-out -I. -I./ -I$(srcdir),$(CPPFLAGS))
 
 # Match the DuckDB version used by the pg_duckdb adapter. An explicit source
 # directory lets package builders supply the signed files without downloads.
