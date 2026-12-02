@@ -119,7 +119,7 @@ tools/build-package.sh 18.7 "$PWD/results/ci/local-pg18.7"
 Choose the archive and its checksum file for your exact PostgreSQL patch release and architecture. Stop the target server before installing the package. On macOS, use `shasum -a 256 -c` for the checksum step. [GitHub Releases](https://github.com/yjhatfdu/pg_prism/releases)
 
 ```sh
-archive=pg_prism-0.1.10-pg18.7-linux-amd64.tar.gz
+archive=pg_prism-0.1.11-pg18.7-linux-amd64.tar.gz
 sha256sum -c "$archive.sha256"
 tar -xzf "$archive"
 "./${archive%.tar.gz}/install.sh" /path/to/pg_config
