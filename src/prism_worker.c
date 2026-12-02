@@ -23,6 +23,7 @@
 #include "executor/spi.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
+#include "nodes/bitmapset.h"
 #include "portability/instr_time.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/interrupt.h"
@@ -63,6 +64,8 @@
 #define PRISM_ACTIVE_POLL_MS 5
 #define PRISM_PROGRESS_ROWS 1024
 #define PRISM_MIRROR_STATE_VERSION 2
+#define PRISM_BATCH_APPEND 1
+#define PRISM_BATCH_REMOVE 2
 
 typedef struct PrismKey
 {
@@ -101,6 +104,7 @@ typedef struct PrismTable
     AttrNumber old_last_attnum;
     XLogRecPtr copy_fence;
     PrismRow *rows;
+    uint8 batch_actions;
     bool local_rebuild;
     bool recopy;
     bool truncate;
@@ -1263,9 +1267,57 @@ clear_pending_rows(void)
     for (int i = 0; i < source_count; i++)
     {
         tables[i].rows = NULL;
+        tables[i].batch_actions = 0;
         tables[i].truncate = false;
         sources[i].changed = false;
     }
+}
+
+static void
+append_batch_key_match(StringInfo sql, const PrismSchema *schema)
+{
+    for (int i = 0; i < schema->key_count; i++)
+    {
+        int index = schema->key_indexes[i];
+
+        appendStringInfoString(sql, i ? " AND mirror." : "mirror.");
+        prism_quote_identifier(sql, schema->columns[index].name);
+        appendStringInfo(sql, " = changes.v%d", index);
+    }
+}
+
+static void
+append_batch_values(StringInfo sql, const PrismSchema *schema)
+{
+    for (int i = 0; i < schema->count; i++)
+        appendStringInfo(sql, "%schanges.v%d", i ? ", " : "", i);
+}
+
+static void
+append_batch_merge(StringInfo sql, Oid oid, const char *stage, const PrismSchema *schema)
+{
+    Bitmapset *keys = NULL;
+    bool first = true;
+
+    appendStringInfo(sql, "MERGE INTO prism_mirror.r_%u AS mirror USING temp.main.%s AS changes ON ",
+                     oid, stage);
+    append_batch_key_match(sql, schema);
+    appendStringInfoString(sql, " WHEN MATCHED AND changes.deleted THEN DELETE");
+    for (int i = 0; i < schema->key_count; i++)
+        keys = bms_add_member(keys, schema->key_indexes[i]);
+    for (int i = 0; i < schema->count; i++)
+    {
+        if (bms_is_member(i, keys))
+            continue;
+        appendStringInfoString(sql, first ? " WHEN MATCHED AND NOT changes.deleted THEN UPDATE SET " : ", ");
+        first = false;
+        prism_quote_identifier(sql, schema->columns[i].name);
+        appendStringInfo(sql, " = changes.v%d", i);
+    }
+    bms_free(keys);
+    appendStringInfoString(sql, " WHEN NOT MATCHED AND NOT changes.deleted THEN INSERT VALUES (");
+    append_batch_values(sql, schema);
+    appendStringInfoChar(sql, ')');
 }
 
 static void
@@ -1284,6 +1336,11 @@ apply_table_changes(const PrismSource *source, const PrismTable *table)
     }
     if (table->rows)
     {
+        bool append = (table->batch_actions & PRISM_BATCH_APPEND) != 0;
+        bool remove = (table->batch_actions & PRISM_BATCH_REMOVE) != 0;
+        const char *method;
+
+        Assert(table->batch_actions != 0);
         appendStringInfo(&sql, "DELETE FROM temp.main.%s", stage);
         run_duckdb(sql.data);
         open_appender(NULL, stage);
@@ -1292,24 +1349,29 @@ apply_table_changes(const PrismSource *source, const PrismTable *table)
         finish_appender();
 
         resetStringInfo(&sql);
-        appendStringInfo(&sql, "DELETE FROM prism_mirror.r_%u AS mirror USING temp.main.%s AS changes WHERE ",
-                         source->oid, stage);
-        for (int i = 0; i < schema->key_count; i++)
+        if (append && remove)
         {
-            int index = schema->key_indexes[i];
-
-            appendStringInfoString(&sql, i ? " AND mirror." : "mirror.");
-            prism_quote_identifier(&sql, schema->columns[index].name);
-            appendStringInfo(&sql, " = changes.v%d", index);
+            append_batch_merge(&sql, source->oid, stage, schema);
+            run_duckdb(sql.data);
+            method = "MERGE";
         }
-        run_duckdb(sql.data);
-
-        resetStringInfo(&sql);
-        appendStringInfo(&sql, "INSERT INTO prism_mirror.r_%u SELECT ", source->oid);
-        for (int i = 0; i < schema->count; i++)
-            appendStringInfo(&sql, "%sv%d", i ? ", " : "", i);
-        appendStringInfo(&sql, " FROM temp.main.%s WHERE NOT deleted", stage);
-        run_duckdb(sql.data);
+        else if (remove)
+        {
+            appendStringInfo(&sql, "DELETE FROM prism_mirror.r_%u AS mirror USING temp.main.%s AS changes WHERE ",
+                             source->oid, stage);
+            append_batch_key_match(&sql, schema);
+            run_duckdb(sql.data);
+            method = "DELETE";
+        }
+        else
+        {
+            appendStringInfo(&sql, "INSERT INTO prism_mirror.r_%u SELECT ", source->oid);
+            append_batch_values(&sql, schema);
+            appendStringInfo(&sql, " FROM temp.main.%s AS changes WHERE NOT changes.deleted", stage);
+            run_duckdb(sql.data);
+            method = "INSERT";
+        }
+        elog(DEBUG1, "pg_prism CDC batch for mirror %u: %s", source->oid, method);
     }
     pfree(stage);
     pfree(sql.data);
@@ -2421,6 +2483,11 @@ prism_decode_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
     }
     else
     {
+        /* An UPDATE may replace an existing key even with no old tuple. */
+        if (change->action != REORDER_BUFFER_CHANGE_INSERT)
+            table->batch_actions |= PRISM_BATCH_REMOVE;
+        if (change->action != REORDER_BUFFER_CHANGE_DELETE)
+            table->batch_actions |= PRISM_BATCH_APPEND;
         if (old_row && (!new_row || old_key.len != new_key.len ||
                         memcmp(old_key.data, new_key.data, old_key.len) != 0))
             record_change(source, table, &old_key, old_row, desc, true);
@@ -2464,6 +2531,7 @@ prism_decode_truncate(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
             hash_search(pending_rows, &row->key, HASH_REMOVE, NULL);
             pfree(key_data);
         }
+        table->batch_actions = 0;
         table->truncate = true;
         source->changed = true;
     }
