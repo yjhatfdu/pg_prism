@@ -1,5 +1,21 @@
 # Changelog / 变更记录
 
+## 0.1.11 · CDC batch writes / CDC 批量写入
+
+- Choose the DuckDB write statement per table and CDC batch. Insert-only
+  batches use `INSERT`, delete-only batches use `DELETE`, and update or mixed
+  batches use `MERGE` with the full primary key.
+- Mirror updates treat `+0.0` and `-0.0` as equal for `real` and
+  `double precision`. A sign-only change may retain the previous sign.
+- Package CI verifies statement selection, same-key delete and reinsert
+  across transactions, floating-point values, restart, and `TRUNCATE`.
+
+- 按表和 CDC 批次选择 DuckDB 写入语句。纯插入用 `INSERT`，纯删除用
+  `DELETE`，更新和混合批次按完整主键执行 `MERGE`。
+- 镜像更新将 `real` 和 `double precision` 的 `+0.0` 与 `-0.0` 视为
+  同一数值。只改变零的符号时，镜像可能保留原符号。
+- 打包 CI 验证写入分流、跨事务同键删再插、浮点值、重启和 `TRUNCATE`。
+
 ## 0.1.10 · Hybrid query routing / 混合查询路由
 
 - Push supported fact-table aggregates to DuckDB before joining unmirrored
