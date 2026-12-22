@@ -82,6 +82,8 @@ On PG 18, set `wal_level = logical` on the primary, restart it, and verify with 
 
 ### Durable slots and WAL retention
 
+When upgrading from 0.1.11 or earlier, install both the new `pg_prism` and the matching `pg_duckdb`, then restart PostgreSQL. Older mirrors can contain stale rows under a previous key or incorrect BC timestamps. On first startup each node keeps the registrations and rebuilds those mirrors once from the source tables. Allow time for full scans and WAL catch-up. Check for `ready` in `prism.status` before requiring mirror execution.
+
 The slot is named `pg_prism_<database OID>` and becomes persistent after the initial snapshot commits in DuckDB. On restart, the worker verifies the cluster, node role, timeline, registrations, and slot position before reusing the mirror and resuming decoding. A missing or invalidated slot, a timeline change, or a mismatch between the mirror and source definitions triggers a new snapshot.
 
 `prism.max_slot_wal_keep_size` defaults to `10GB`. Set it in `postgresql.conf` or through `ALTER SYSTEM`, then reload. Set `-1` to disable the check. Retained bytes are measured from the earliest WAL position required by the slot to the local flush position on the primary or replay position on a standby. Old transactions can also hold that position back. Above the limit, the worker persists a pause marker, drops its logical slot, and stops serving mirror queries. `prism.status.state` shows `paused`. Preferred mirror mode falls back to PostgreSQL. Required mirror mode raises an error. The pause persists across restarts. After adjusting configuration, run `SELECT prism.resume_mirrors();` on the paused node. This also works on read-only hot standbys, since it creates a local slot, takes a snapshot, and replays WAL on that node.
@@ -117,9 +119,13 @@ The worker binds source tables by PostgreSQL OID. The mirror tables are named `p
 
 Sources use the default replica identity and a non-deferrable primary key. Supported key types include `smallint`, `integer`, `bigint`, `text`, `varchar`, and `uuid`. They can be mixed in composite keys. String keys require deterministic collations. CDC groups by the full key. Updating any primary key column records a delete of the old key and a write of the new key.
 
+For each update or delete, the worker checks the replica identity in effect at the time of the change. If the default identity did not cover the entire mirror key or a delete lacks the old row, the worker rebuilds only that table. This check still applies if the same transaction restores the original key before commit.
+
 Initialization currently scans Heap rows and batches inserts through the Appender in the worker process, with no libpq or Quack round trips. The PostgreSQL 19.0 experiment validated a parallel snapshot import and CDC continuity using DuckDB's `postgres` extension on the primary and physical hot standby. The pg_duckdb in-process scanner can also reuse an active PostgreSQL snapshot for future parallel and vectorized load experiments. [Scanner experiment and throughput](initialization-postgres-experiment.en.md) · [pg_duckdb scanner](https://github.com/duckdb/pg_duckdb/blob/4e921ffbe4a16b3caec6cf24ca0151fa9d88032d/src/scan/postgres_table_reader.cpp#L77)
 
 Supported column types include Boolean, all three integer widths, floating point, text, `varchar`, UUID, date, timestamp, and timestamp with time zone. `numeric(p,s)` maps to DuckDB `DECIMAL` of the same precision and scale for `p <= 38` and `0 <= s <= p`. A table with `NaN` is marked `invalid`. After correcting its data, trigger a single-table rebuild. Generated columns are outside the current scope. PostgreSQL evaluates source defaults and the worker copies their stored values to the read-only mirror.
+
+`timestamp` and `timestamptz` support BC dates and both infinities. Finite values must be earlier than `294247-01-01 00:00:00`, using UTC for `timestamptz`. An out-of-range value marks only that table `invalid` with reason `source_data_not_representable`.
 
 | PostgreSQL operation | pg_prism behavior |
 | --- | --- |
@@ -131,6 +137,8 @@ Supported column types include Boolean, all three integer widths, floating point
 Registration and structural changes requiring a rescan affect only their target tables. The worker uses single-table snapshot visibility to skip WAL changes already included in the copy, keeping the existing slot. The affected mirrors stop providing new read endpoints while syncing schema, copying, and catching up. The remaining mirrors can still be queried through Quack. Large snapshots run on the same worker and can delay CDC processing. The worker rescans a table if a change arrives without the contents of an unchanged TOAST field.
 
 ## Regression checks
+
+An assertion-enabled PostgreSQL 19.0 `pg_dump` can fail in `DOTypeNameCompare` even with only `pg_duckdb` installed. For dump and restore tests on this version, use a release build of the same `pg_dump` version.
 
 Run isolated-cluster checks from the repository root after installation. `test/sql_activation.py` uses `wal_level = logical` on PG 18 and the default WAL settings on PG 19. It checks online activation of two databases, restart recovery, dump and restore, extension removal, and online discovery on physical hot standby.
 

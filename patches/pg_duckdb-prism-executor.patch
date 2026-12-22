@@ -175,7 +175,7 @@ index b4c854d..0e1e628 100644
  }
  
 diff --git a/src/pgduckdb_node.cpp b/src/pgduckdb_node.cpp
-index 7c374ff..32bfaae 100644
+index 7c374ff..913a383 100644
 --- a/src/pgduckdb_node.cpp
 +++ b/src/pgduckdb_node.cpp
 @@ -2,25 +2,35 @@
@@ -350,7 +350,7 @@ index 7c374ff..32bfaae 100644
  			} else {
  				slot->tts_isnull[col] = false;
  				if (!pgduckdb::ConvertDuckToPostgresValue(slot, value, col)) {
-@@ -520,8 +627,150 @@ Duckdb_ExplainCustomScan(CustomScanState *node, List * /*ancestors*/, ExplainSta
+@@ -520,8 +627,168 @@ Duckdb_ExplainCustomScan(CustomScanState *node, List * /*ancestors*/, ExplainSta
  	InvokeCPPFunc(Duckdb_ExplainCustomScan_Cpp, node, es);
  }
  
@@ -373,13 +373,13 @@ index 7c374ff..32bfaae 100644
 +	return pgduckdb::IsExtensionRegistered() && pgduckdb::IsDuckdbExecutionAllowed();
 +}
 +
-+struct PrismDivisionError {
++struct PrismArithmeticError {
 +	int sqlstate;
 +	const char *message;
 +};
 +
-+static PrismDivisionError
-+PrismDivisionFailure(const std::exception &exception) {
++static PrismArithmeticError
++PrismArithmeticFailure(const std::exception &exception) {
 +	const duckdb::ErrorData error(exception);
 +	const auto &raw_message = error.RawMessage();
 +	const auto message = raw_message.substr(0, raw_message.find('\n'));
@@ -390,6 +390,24 @@ index 7c374ff..32bfaae 100644
 +	if (error.Type() == duckdb::ExceptionType::INVALID_INPUT &&
 +	    message.compare(0, sizeof(zero_prefix) - 1, zero_prefix) == 0) {
 +		return {ERRCODE_DIVISION_BY_ZERO, "division by zero"};
++	}
++	// Integer arithmetic is narrowed back to its PG result type after
++	// every operation. Match only an integer-to-integer range failure.
++	if (error.Type() == duckdb::ExceptionType::CONVERSION && message.rfind("Type INT", 0) == 0) {
++		static constexpr char range[] = "out of range for the destination type ";
++		auto pos = message.find(range);
++		if (pos != std::string::npos) {
++			const auto type = message.substr(pos + sizeof(range) - 1);
++			if (type == "INT16") {
++				return {ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "smallint out of range"};
++			}
++			if (type == "INT32") {
++				return {ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range"};
++			}
++			if (type == "INT64") {
++				return {ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range"};
++			}
++		}
 +	}
 +	if (error.Type() == duckdb::ExceptionType::OUT_OF_RANGE) {
 +		if (message == "Overflow in division of -32768 / -1") {
@@ -406,7 +424,7 @@ index 7c374ff..32bfaae 100644
 +}
 +
 +static void
-+ReportPrismDivisionFailure(PrismDivisionError error) {
++ReportPrismArithmeticFailure(PrismArithmeticError error) {
 +	// Report only after C++ exceptions and local resource owners are unwound.
 +	if (error.sqlstate) {
 +		ereport(ERROR, (errcode(error.sqlstate), errmsg_internal("%s", error.message)));
@@ -415,7 +433,7 @@ index 7c374ff..32bfaae 100644
 +
 +static void *
 +PrismStart(CustomScanState *parent, const char *query) {
-+	PrismDivisionError error {};
++	PrismArithmeticError error {};
 +	try {
 +		auto connection = pgduckdb::DuckDBManager::CreateConnection();
 +		auto loaded = connection->Query("LOAD quack");
@@ -459,25 +477,25 @@ index 7c374ff..32bfaae 100644
 +		state->fetch_next = true;
 +		return state;
 +	} catch (const std::exception &exception) {
-+		error = PrismDivisionFailure(exception);
++		error = PrismArithmeticFailure(exception);
 +	}
-+	ReportPrismDivisionFailure(error);
++	ReportPrismArithmeticFailure(error);
 +	return nullptr;
 +}
 +
 +static bool
 +PrismFetch(void *handle, TupleTableSlot **slot) {
 +	auto previous_context = CurrentMemoryContext;
-+	PrismDivisionError error {};
++	PrismArithmeticError error {};
 +	try {
 +		auto *state = static_cast<DuckdbScanState *>(handle);
 +		*slot = Duckdb_ExecCustomScan_Cpp(&state->css);
 +		return true;
 +	} catch (const std::exception &exception) {
 +		MemoryContextSwitchTo(previous_context);
-+		error = PrismDivisionFailure(exception);
++		error = PrismArithmeticFailure(exception);
 +	}
-+	ReportPrismDivisionFailure(error);
++	ReportPrismArithmeticFailure(error);
 +	return false;
 +}
 +
@@ -497,7 +515,7 @@ index 7c374ff..32bfaae 100644
 +
  void
  DuckdbInitNode() {
-+	*find_rendezvous_variable("pg_duckdb.prism_executor_v10") = &prism_executor;
++	*find_rendezvous_variable("pg_duckdb.prism_executor_v11") = &prism_executor;
  	/* setup scan methods */
  	memset(&duckdb_scan_scan_methods, 0, sizeof(duckdb_scan_scan_methods));
  	duckdb_scan_scan_methods.CustomName = "DuckDBScan";
@@ -695,7 +713,7 @@ index 267283d..9890ddd 100644
   * pgduckdb_get_tabledef returns the definition of a given table. This
   * definition includes table's schema, default column values, not null and check
 diff --git a/src/vendor/pg_ruleutils_18.c b/src/vendor/pg_ruleutils_18.c
-index abb9bf2..24455de 100644
+index abb9bf2..44035ea 100644
 --- a/src/vendor/pg_ruleutils_18.c
 +++ b/src/vendor/pg_ruleutils_18.c
 @@ -54,6 +54,7 @@
@@ -795,16 +813,17 @@ index abb9bf2..24455de 100644
  				if (!PRETTY_PAREN(context))
  					appendStringInfoChar(buf, ')');
  			}
-@@ -10784,6 +10814,8 @@ looks_like_function(Node *node)
+@@ -10784,6 +10814,9 @@ looks_like_function(Node *node)
  /*
   * get_oper_expr			- Parse back an OpExpr node
   */
 +#include "prism_icu_like.inc"
++#include "prism_expression.inc"
 +
  static void
  get_oper_expr(OpExpr *expr, deparse_context *context)
  {
-@@ -10791,6 +10823,73 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
+@@ -10791,6 +10824,75 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
  	Oid			opno = expr->opno;
  	List	   *args = expr->args;
  
@@ -852,6 +871,8 @@ index abb9bf2..24455de 100644
 +		appendStringInfoChar(buf, ')');
 +		return;
 +	}
++	if (pgduckdb_prism_deparsing() && prism_integer_arithmetic(expr, context))
++		return;
 +	if (pgduckdb_prism_deparsing() && pgduckdb_prism_integer_division(get_opcode(opno)))
 +	{
 +		const char *type = format_type_be(expr->opresulttype);
@@ -878,7 +899,7 @@ index abb9bf2..24455de 100644
  	if (!PRETTY_PAREN(context))
  		appendStringInfoChar(buf, '(');
  	if (list_length(args) == 2)
-@@ -10822,9 +10921,36 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
+@@ -10822,9 +10924,36 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
  		appendStringInfoChar(buf, ')');
  }
  
@@ -915,12 +936,14 @@ index abb9bf2..24455de 100644
  static void
  get_func_expr(FuncExpr *expr, deparse_context *context,
  			  bool showimplicit)
-@@ -10837,6 +10963,117 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
+@@ -10837,6 +10966,119 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
  	bool		use_variadic;
  	ListCell   *l;
  
 +	if (pgduckdb_prism_deparsing())
 +	{
++		if (prism_text_function(expr, context))
++			return;
 +		if (funcoid == F_NUMERIC_INT2 || funcoid == F_NUMERIC_INT4 || funcoid == F_NUMERIC_INT8)
 +		{
 +			int width = funcoid == F_NUMERIC_INT2 ? 5 : funcoid == F_NUMERIC_INT4 ? 10 : 19;
@@ -1033,7 +1056,7 @@ index abb9bf2..24455de 100644
  	/*
  	 * If the function call came from an implicit coercion, then just show the
  	 * first argument --- unless caller wants to see implicit coercions.
-@@ -10921,10 +11158,79 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
+@@ -10921,10 +11163,79 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
  /*
   * get_agg_expr			- Parse back an Aggref node
   */
@@ -1113,7 +1136,7 @@ index abb9bf2..24455de 100644
  	get_agg_expr_helper(aggref, context, original_aggref, NULL, NULL,
  						false);
  }
-@@ -11547,11 +11853,58 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
+@@ -11547,11 +11858,58 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
  		return;
  	}
  
@@ -1172,7 +1195,7 @@ index abb9bf2..24455de 100644
  	switch (constval->consttype)
  	{
  		case INT4OID:
-@@ -12461,6 +12814,10 @@ get_from_clause_item(Node *jtnode, Query *query, deparse_context *context)
+@@ -12461,6 +12819,10 @@ get_from_clause_item(Node *jtnode, Query *query, deparse_context *context)
  			case RTE_FUNCTION:
  				/* Function RTE */
  				rtfunc1 = (RangeTblFunction *) linitial(rte->functions);
@@ -1184,7 +1207,7 @@ index abb9bf2..24455de 100644
  				/*
  				 * Omit ROWS FROM() syntax for just one function, unless it
 diff --git a/src/vendor/pg_ruleutils_19.c b/src/vendor/pg_ruleutils_19.c
-index caa4d0d..ffca811 100644
+index caa4d0d..2b009eb 100644
 --- a/src/vendor/pg_ruleutils_19.c
 +++ b/src/vendor/pg_ruleutils_19.c
 @@ -54,6 +54,7 @@
@@ -1284,16 +1307,17 @@ index caa4d0d..ffca811 100644
  				if (!PRETTY_PAREN(context))
  					appendStringInfoChar(buf, ')');
  			}
-@@ -10878,6 +10908,8 @@ looks_like_function(Node *node)
+@@ -10878,6 +10908,9 @@ looks_like_function(Node *node)
  /*
   * get_oper_expr			- Parse back an OpExpr node
   */
 +#include "prism_icu_like.inc"
++#include "prism_expression.inc"
 +
  static void
  get_oper_expr(OpExpr *expr, deparse_context *context)
  {
-@@ -10885,6 +10917,73 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
+@@ -10885,6 +10918,75 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
  	Oid			opno = expr->opno;
  	List	   *args = expr->args;
  
@@ -1341,6 +1365,8 @@ index caa4d0d..ffca811 100644
 +		appendStringInfoChar(buf, ')');
 +		return;
 +	}
++	if (pgduckdb_prism_deparsing() && prism_integer_arithmetic(expr, context))
++		return;
 +	if (pgduckdb_prism_deparsing() && pgduckdb_prism_integer_division(get_opcode(opno)))
 +	{
 +		const char *type = format_type_be(expr->opresulttype);
@@ -1367,7 +1393,7 @@ index caa4d0d..ffca811 100644
  	if (!PRETTY_PAREN(context))
  		appendStringInfoChar(buf, '(');
  	if (list_length(args) == 2)
-@@ -10916,9 +11015,36 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
+@@ -10916,9 +11018,36 @@ get_oper_expr(OpExpr *expr, deparse_context *context)
  		appendStringInfoChar(buf, ')');
  }
  
@@ -1404,12 +1430,14 @@ index caa4d0d..ffca811 100644
  static void
  get_func_expr(FuncExpr *expr, deparse_context *context,
  			  bool showimplicit)
-@@ -10931,6 +11057,117 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
+@@ -10931,6 +11060,119 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
  	bool		use_variadic;
  	ListCell   *l;
  
 +	if (pgduckdb_prism_deparsing())
 +	{
++		if (prism_text_function(expr, context))
++			return;
 +		if (funcoid == F_NUMERIC_INT2 || funcoid == F_NUMERIC_INT4 || funcoid == F_NUMERIC_INT8)
 +		{
 +			int width = funcoid == F_NUMERIC_INT2 ? 5 : funcoid == F_NUMERIC_INT4 ? 10 : 19;
@@ -1522,7 +1550,7 @@ index caa4d0d..ffca811 100644
  	/*
  	 * If the function call came from an implicit coercion, then just show the
  	 * first argument --- unless caller wants to see implicit coercions.
-@@ -11015,10 +11252,79 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
+@@ -11015,10 +11257,79 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
  /*
   * get_agg_expr			- Parse back an Aggref node
   */
@@ -1602,7 +1630,7 @@ index caa4d0d..ffca811 100644
  	get_agg_expr_helper(aggref, context, original_aggref, NULL, NULL,
  						false);
  }
-@@ -11647,11 +11953,58 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
+@@ -11647,11 +11958,58 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
  		return;
  	}
  
@@ -1661,7 +1689,7 @@ index caa4d0d..ffca811 100644
  	switch (constval->consttype)
  	{
  		case INT4OID:
-@@ -12607,6 +12960,10 @@ get_from_clause_item(Node *jtnode, Query *query, deparse_context *context)
+@@ -12607,6 +12965,10 @@ get_from_clause_item(Node *jtnode, Query *query, deparse_context *context)
  			case RTE_FUNCTION:
  				/* Function RTE */
  				rtfunc1 = (RangeTblFunction *) linitial(rte->functions);
@@ -1921,6 +1949,78 @@ index 0000000..9d669e5
 +	appendStringInfo(context->buf, "]::TIMESTAMPTZ[])%s AS prism_series(generate_series%s))",
 +					 ordinality ? " WITH ORDINALITY" : "", ordinality ? ", ordinality" : "");
 +	return true;
++}
+diff --git a/src/vendor/prism_expression.inc b/src/vendor/prism_expression.inc
+new file mode 100644
+index 0000000..cb13d49
+--- /dev/null
++++ b/src/vendor/prism_expression.inc
+@@ -0,0 +1,66 @@
++/* Preserve the PG operator's width even inside a predicate. DuckDB can
++ * rewrite x + k > c as x > c - k, hiding intermediate integer overflow.
++ * Compute in the next wider type, then range-check the result at each
++ * operation. Even a product of two signed 64-bit values fits in HUGEINT. */
++static bool
++prism_integer_arithmetic(OpExpr *expr, deparse_context *context)
++{
++	StringInfo	buf = context->buf;
++	List	   *args = expr->args;
++	const char *wide;
++	const char *op;
++
++	if (list_length(args) != 2)
++		return false;
++	switch (expr->opresulttype)
++	{
++		case INT2OID: wide = "INTEGER"; break;
++		case INT4OID: wide = "BIGINT"; break;
++		case INT8OID: wide = "HUGEINT"; break;
++		default: return false;
++	}
++	foreach_ptr(Node, arg, args)
++	{
++		Oid type = exprType(arg);
++
++		if (type != INT2OID && type != INT4OID && type != INT8OID)
++			return false;
++	}
++	op = get_opname(expr->opno);
++	if (!op || (strcmp(op, "+") && strcmp(op, "-") && strcmp(op, "*")))
++		return false;
++
++	appendStringInfoString(buf, "CAST((CAST(");
++	get_rule_expr(linitial(args), context, true);
++	appendStringInfo(buf, " AS %s) %s CAST(", wide, op);
++	get_rule_expr(lsecond(args), context, true);
++	appendStringInfo(buf, " AS %s)) AS %s)", wide, format_type_be(expr->opresulttype));
++	return true;
++}
++
++static bool
++prism_text_function(FuncExpr *expr, deparse_context *context)
++{
++	StringInfo	buf = context->buf;
++	Oid			func = expr->funcid;
++
++	if (func == F_BTRIM_TEXT || func == F_LTRIM_TEXT || func == F_RTRIM_TEXT)
++	{
++		/* PG's default is one ASCII space, not all Unicode whitespace. */
++		appendStringInfo(buf, "%s(", func == F_BTRIM_TEXT ? "trim" :
++						 func == F_LTRIM_TEXT ? "ltrim" : "rtrim");
++		get_rule_expr(linitial(expr->args), context, true);
++		appendStringInfoString(buf, ", ' ')");
++		return true;
++	}
++	if (func == F_TO_HEX_INT4 || func == F_TO_HEX_INT8)
++	{
++		/* DuckDB sign-extends negative integers to 64 bits. */
++		appendStringInfoString(buf, "lower(right(to_hex(CAST(");
++		get_rule_expr(linitial(expr->args), context, true);
++		appendStringInfo(buf, " AS %s)), %d))", func == F_TO_HEX_INT4 ? "INTEGER" : "BIGINT",
++						 func == F_TO_HEX_INT4 ? 8 : 16);
++		return true;
++	}
++	return false;
 +}
 diff --git a/src/vendor/prism_icu_like.inc b/src/vendor/prism_icu_like.inc
 new file mode 100644

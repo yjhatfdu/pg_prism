@@ -104,7 +104,7 @@ EXPLAIN (ANALYZE, FORMAT JSON) SELECT sum(amount) FROM orders WHERE id >= 10;
 
 普通角色需要原 PG 表或列的 `SELECT` 权限，以及 `duckdb.postgres_role` 对应角色的成员资格。启用 RLS 的表由 PG 执行策略。调用 `prism.wait_until_applied()` 的角色另需 `prism` schema 的 `USAGE` 和函数的 `EXECUTE`。
 
-优先使用镜像时，如果镜像不可用，或远端执行在返回首行前失败，Prism 可以回退到原生计划。严格镜像模式遇到这些情况会返回 `55000`。返回部分结果后远端执行失败，两种模式都报告 `08006`。整数除法错误在两种模式下都保留 PostgreSQL SQLSTATE。应用按报表的幂等性和新鲜度要求决定是否重试。
+优先使用镜像时，如果镜像不可用，或远端执行在返回首行前失败，Prism 可以回退到原生计划。严格镜像模式遇到这些情况会返回 `55000`。返回部分结果后远端执行失败，两种模式都报告 `08006`。整数加、减、乘、除的溢出和除零错误在两种模式下都保留 PostgreSQL SQLSTATE。应用按报表的幂等性和新鲜度要求决定是否重试。
 
 ## pg_duckdb 衔接
 
@@ -116,9 +116,11 @@ Prism 校验已绑定的查询树、各层表是否可读镜像及已知的跨�
 
 用于排序和比较的 `AVG` 可在镜像端完成，输入可以是整数表达式或已知精度和小数位数的 `numeric` 列。比较支持 `HAVING` 和标量子查询中的平均值及其加减乘表达式，也支持固定舍入位数的 `HAVING ROUND(AVG(x), n)` 比较。DuckDB 计算 `SUM(x)` 和非空的 `COUNT(x)`，再用插件注册的精确除法计算平均值。除法按 PG 19 的规则选择小数位数，恰好半值时向远离零的方向舍入。中间和超出 DuckDB 的 `DECIMAL(38,s)` 范围，或平均值无法精确存入 `DECIMAL(38,24)` 时，按镜像查询失败规则处理。 [镜像平均值实现](../src/prism_numeric.c)
 
-整数 `/` 按 PostgreSQL 解析出的 `smallint`、`integer` 或 `bigint` 返回类型下推到 DuckDB 的 `//`。商向零截断，除零和溢出分别返回 SQLSTATE `22012` 和 `22003`。
+整数加、减、乘在每一步检查 PostgreSQL 规定的结果位宽，包括比较条件中的中间结果。整数 `/` 按 PostgreSQL 解析出的 `smallint`、`integer` 或 `bigint` 返回类型下推到 DuckDB 的 `//`。商向零截断，除零和溢出分别返回 SQLSTATE `22012` 和 `22003`。
 
-日期、`timestamp` 和 `timestamptz` 之间的常用转换可下推，包括按 `date_trunc('month', fee_time)::date` 分组和排序。带时区的转换和两参数 `date_trunc` 读取执行时的 `TimeZone`（IANA 时区名称）。带时区的 `date_trunc` 支持年、季度、月、周、日、时、分、秒。显式 `AT TIME ZONE` 和三参数 `date_trunc` 支持常量 IANA 区域名和 `UTC`。
+`trim`、`ltrim`、`rtrim` 默认仅去除普通空格（U+0020）。`to_hex` 使用小写，负数保留原参数的位宽。`ntile` 仅下推正整数常量分桶数，`split_part` 仅下推非零常量下标。整数位移由 PostgreSQL 执行。
+
+日期、`timestamp` 和 `timestamptz` 之间的常用转换可下推，包括按 `date_trunc('month', fee_time)::date` 分组和排序。带时区的转换和两参数 `date_trunc` 读取执行时的 `TimeZone`（IANA 时区名称）。两种时间戳的 `date_trunc` 支持年、季度、月、周、日、时、分、秒。世纪等其他单位由 PostgreSQL 执行。显式 `AT TIME ZONE` 和三参数 `date_trunc` 支持常量 IANA 区域名和 `UTC`。
 
 `EXTRACT` 的已支持日期和时间单位保留 PG 的数值类型和公元前年份。兼容的三参数 `regexp_replace` 使用同一个 DuckDB 函数，并保留 PG 默认的换行匹配行为。涉及正则选择顺序、特有转义或 locale 的表达式可能回退，具体取决于两个引擎的语义。 [PostgreSQL 模式匹配](https://www.postgresql.org/docs/19/functions-matching.html) [DuckDB 正则表达式](https://duckdb.org/docs/2.0/sql/functions/regular_expressions)
 
@@ -130,7 +132,7 @@ Prism 校验已绑定的查询树、各层表是否可读镜像及已知的跨�
 
 固定正步长和常量原点的 `date_bin` 支持两种时间戳。`EXTRACT(DOW/ISODOW …)` 支持日期和两种时间戳。`FROM generate_series(timestamp, timestamp, interval)` 支持有限常量起止点和正步长，可用于与镜像左连接补齐日期。带时区的重载允许常量区间和同方向的正负步长，最多展开 4096 个时间点。PG 按会话或显式时区生成时间点，DuckDB 执行后续连接及聚合。 [PostgreSQL 日期时间函数](https://www.postgresql.org/docs/19/functions-datetime.html)
 
-`ILIKE` 和 `NOT ILIKE` 支持常量或绑定参数模式，以及常量 `ESCAPE`。`"C"` 大小写规则可转为完整正则匹配。使用启用了 ICU 的 PostgreSQL SDK 构建时，确定性 ICU 排序规则（含数据库默认 ICU locale）使用同一个 ICU 库在镜像端转换大小写，再执行带转义的匹配。标准预编译包采用不带 ICU 的构建，ICU 匹配由 PostgreSQL 执行。语义等价的 ASCII 值及无转义 ASCII 模式可以走 DuckDB 原生匹配。逐行变化的模式和其他大小写规则由 PostgreSQL 执行。
+`ILIKE` 和 `NOT ILIKE` 支持常量或绑定参数模式，以及常量 `ESCAPE`。`"C"` 大小写规则可转为完整正则匹配。使用启用了 ICU 的 PostgreSQL SDK 构建时，确定性 ICU 排序规则（含数据库默认 ICU locale）使用同一个 ICU 库在镜像端转换大小写，再执行带转义的匹配。`SHOW prism.icu_enabled` 可查看 pg_prism 自身是否启用了 ICU。标准预编译包采用不带 ICU 的构建，ICU 匹配由 PostgreSQL 执行。语义等价的 ASCII 值及无转义 ASCII 模式可以走 DuckDB 原生匹配。逐行变化的模式和其他大小写规则由 PostgreSQL 执行。
 
 最外层直接输出且舍入位数为常量的 `ROUND(AVG(x), n)` 使用 PG 的精确除法和舍入。`HAVING` 中对定标 `numeric` 列或整数表达式的平均值取舍入，使用 DuckDB 中的精确除法，再比较舍入结果。`STDDEV_SAMP(numeric(p,s))` 在 `p <= 19` 时可把计数、和与平方和交给 DuckDB，再由 PG 完成精确开方。这个聚合出现在 `HAVING`、排序或去重时由 PostgreSQL 执行。DuckDB 的分组筛选看不到在 PG 中完成的最终值。
 

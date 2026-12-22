@@ -122,6 +122,7 @@ typedef struct PrismRouteScan
 } PrismRouteScan;
 
 static bool prism_enabled;
+static bool prism_icu_enabled;
 static bool prism_require_mirror;
 static bool prism_cost_based_routing;
 static bool prism_cost_backend_warm;
@@ -316,6 +317,10 @@ operator_supported(OpExpr *op)
             integer_type(exprType(lsecond(op->args)));
     if (function == F_NUMERIC_POWER)
         return false;
+    /* Oversized or negative shift counts can give different results. */
+    if (function == F_INT2SHL || function == F_INT4SHL || function == F_INT8SHL ||
+        function == F_INT2SHR || function == F_INT4SHR || function == F_INT8SHR)
+        return false;
     if (op->opresulttype == BOOLOID)
     {
         if (function == F_TEXTLIKE || function == F_TEXTNLIKE)
@@ -418,7 +423,7 @@ named_time_zone(Node *node)
 }
 
 static bool
-zoned_trunc_supported(FuncExpr *function)
+trunc_supported(FuncExpr *function)
 {
     const char *field = text_constant(linitial(function->args));
 
@@ -441,9 +446,10 @@ scalar_function_supported(FuncExpr *function)
         case F_TO_CHAR_TIMESTAMP_TEXT:
         case F_TO_CHAR_TIMESTAMPTZ_TEXT:
             return text_constant(lsecond(function->args)) != NULL;
+        case F_DATE_TRUNC_TEXT_TIMESTAMP:
         case F_DATE_TRUNC_TEXT_TIMESTAMPTZ:
         case F_DATE_TRUNC_TEXT_TIMESTAMPTZ_TEXT:
-            return zoned_trunc_supported(function);
+            return trunc_supported(function);
         case F_TIMEZONE_TEXT_TIMESTAMP:
         case F_TIMEZONE_TEXT_TIMESTAMPTZ:
             return named_time_zone(linitial(function->args));
@@ -497,6 +503,14 @@ scalar_function_supported(FuncExpr *function)
             return unit == DTK_YEAR || unit == DTK_DOW || unit == DTK_ISODOW ||
                 (unit >= DTK_DAY && unit <= DTK_QUARTER) ||
                 (function->funcid != F_EXTRACT_TEXT_DATE && (unit == DTK_HOUR || unit == DTK_MINUTE));
+        }
+        case F_SPLIT_PART:
+        {
+            Node *position = lthird(function->args);
+
+            /* PG raises 22023 for field zero. DuckDB returns empty text. */
+            return IsA(position, Const) && !castNode(Const, position)->constisnull &&
+                DatumGetInt32(castNode(Const, position)->constvalue) != 0;
         }
         case F_SUBSTRING_TEXT_INT4:
         case F_SUBSTRING_TEXT_INT4_INT4:
@@ -1397,6 +1411,15 @@ route_unsupported(Node *node, PrismQuery *route)
         {
             WindowFunc *window = castNode(WindowFunc, node);
 
+            if (window->winfnoid == F_NTILE)
+            {
+                Node *buckets = linitial(window->args);
+
+                /* PG takes the bucket count from the first partition row. */
+                if (!IsA(buckets, Const) || castNode(Const, buckets)->constisnull ||
+                    DatumGetInt32(castNode(Const, buckets)->constvalue) <= 0)
+                    return true;
+            }
             if (window->winagg ? !regular_aggregate(window->winfnoid, window->wintype, window->inputcollid) :
                 !worker_function(window->winfnoid, window->wintype))
                 return true;
@@ -2596,8 +2619,8 @@ exec_route(CustomScanState *node)
                 if (state->remote)
                     mark_cost_backend_warm();
             }
-            else
-                MemoryContextSwitchTo(previous);
+            /* A failed profiling probe also leaves scratch current. */
+            MemoryContextSwitchTo(previous);
             if (!state->remote)
                 state->fallback_reason = sql ? "the remote mirror query could not start" :
                     "the bound query could not be translated for DuckDB";
@@ -2851,6 +2874,15 @@ assign_min_lsn(const char *setting, void *extra)
 void
 prism_route_init(void)
 {
+#ifdef USE_ICU
+    const bool has_icu = true;
+#else
+    const bool has_icu = false;
+#endif
+
+    DefineCustomBoolVariable("prism.icu_enabled", "Whether pg_prism was built with ICU support.",
+                             NULL, &prism_icu_enabled, has_icu, PGC_INTERNAL, GUC_NOT_IN_SAMPLE,
+                             NULL, NULL, NULL);
     DefineCustomBoolVariable("prism.enabled", "Allow queries to use asynchronous columnar mirrors.",
                              NULL, &prism_enabled, false, PGC_USERSET, 0, NULL, assign_enable, NULL);
     DefineCustomIntVariable("prism.max_lag_bytes", "Maximum source WAL lag for mirror queries, or -1 to allow any lag.",
@@ -2873,7 +2905,7 @@ prism_route_init(void)
                              PGC_USERSET, GUC_UNIT_MS, NULL, assign_cost_parameter, NULL);
     DefineCustomStringVariable("prism.min_lsn", "Minimum WAL position for mirror execution.",
                                NULL, &prism_min_lsn_setting, "", PGC_USERSET, 0, check_min_lsn, assign_min_lsn, NULL);
-    executor_rendezvous = find_rendezvous_variable("pg_duckdb.prism_executor_v10");
+    executor_rendezvous = find_rendezvous_variable("pg_duckdb.prism_executor_v11");
     RegisterCustomScanMethods(&route_methods);
     previous_planner = planner_hook;
     planner_hook = plan_route;

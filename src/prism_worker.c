@@ -7,6 +7,7 @@
 
 #include <sys/stat.h>
 
+#include "access/sysattr.h"
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/xact.h"
@@ -63,7 +64,8 @@
 #define PRISM_MAX_PENDING_ROWS 1000000
 #define PRISM_ACTIVE_POLL_MS 5
 #define PRISM_PROGRESS_ROWS 1024
-#define PRISM_MIRROR_STATE_VERSION 2
+/* Older images can contain stale keys or misinterpreted BC timestamps. */
+#define PRISM_MIRROR_STATE_VERSION 3
 #define PRISM_BATCH_APPEND 1
 #define PRISM_BATCH_REMOVE 2
 
@@ -311,7 +313,28 @@ static bool
 by_value_column(Oid type)
 {
     return type == INT2OID || type == INT4OID || type == INT8OID ||
-        type == BOOLOID || type == FLOAT4OID || type == FLOAT8OID;
+        type == BOOLOID || type == FLOAT4OID || type == FLOAT8OID ||
+        type == TIMESTAMPOID || type == TIMESTAMPTZOID;
+}
+
+/* Both timestamp types store microseconds. pg_duckdb's result conversion
+ * accepts finite Unix times strictly before 294247-01-01. */
+static bool
+timestamp_representable(Timestamp value)
+{
+    return TIMESTAMP_NOT_FINITE(value) ||
+        value < INT64CONST(9223371244800000000) - USECS_PER_DAY * (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE);
+}
+
+static int64
+timestamp_micros(Timestamp value)
+{
+    Assert(timestamp_representable(value));
+    if (TIMESTAMP_IS_NOBEGIN(value))
+        return -PG_INT64_MAX;
+    if (TIMESTAMP_IS_NOEND(value))
+        return PG_INT64_MAX;
+    return value + USECS_PER_DAY * (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE);
 }
 
 static duckdb_state
@@ -333,6 +356,10 @@ append_cell(const PrismColumn *column, const PrismCell *cell)
             return duckdb_append_float(active_appender, DatumGetFloat4(cell->value));
         case FLOAT8OID:
             return duckdb_append_double(active_appender, DatumGetFloat8(cell->value));
+        case TIMESTAMPOID:
+        case TIMESTAMPTZOID:
+            return duckdb_append_timestamp(active_appender,
+                (duckdb_timestamp) {.micros = timestamp_micros(DatumGetTimestamp(cell->value))});
         default:
             return duckdb_append_varchar(active_appender, DatumGetCString(cell->value));
     }
@@ -1055,9 +1082,12 @@ cell_value(const PrismColumn *column, Datum value, bool is_null)
 static bool
 valid_mirror_cell(const PrismColumn *column, const PrismCell *cell)
 {
+    if (cell->is_null)
+        return true;
+    if (column->type == TIMESTAMPOID || column->type == TIMESTAMPTZOID)
+        return timestamp_representable(DatumGetTimestamp(cell->value));
     /* A PG numeric with a typmod can still hold NaN. DuckDB DECIMAL cannot. */
-    return column->type != NUMERICOID || cell->is_null ||
-        strcmp(DatumGetCString(cell->value), "NaN") != 0;
+    return column->type != NUMERICOID || strcmp(DatumGetCString(cell->value), "NaN") != 0;
 }
 
 static void
@@ -1539,9 +1569,31 @@ alter_column(StringInfo sql, Oid oid, const char *action, const char *name)
     prism_quote_identifier(sql, name);
 }
 
-static void
-append_default(StringInfo sql, const PrismColumn *column, const char *value)
+static bool
+append_default(StringInfo sql, const PrismColumn *column, Datum datum)
 {
+    char *value;
+
+    if (column->type == TIMESTAMPOID || column->type == TIMESTAMPTZOID)
+    {
+        Timestamp timestamp = DatumGetTimestamp(datum);
+
+        if (!timestamp_representable(timestamp))
+            return false;
+        if (!TIMESTAMP_NOT_FINITE(timestamp))
+        {
+            appendStringInfo(sql, " DEFAULT %s(" INT64_FORMAT "::BIGINT)",
+                             column->type == TIMESTAMPOID ? "make_timestamp" : "make_timestamptz",
+                             timestamp_micros(timestamp));
+            return true;
+        }
+    }
+    value = duckdb_column_value(column, datum);
+    if (column->type == NUMERICOID && strcmp(value, "NaN") == 0)
+    {
+        pfree(value);
+        return false;
+    }
     appendStringInfoString(sql, " DEFAULT CAST('");
     for (const char *p = value; *p; p++)
     {
@@ -1552,6 +1604,8 @@ append_default(StringInfo sql, const PrismColumn *column, const char *value)
     appendStringInfoString(sql, "' AS ");
     append_duck_type(sql, column);
     appendStringInfoChar(sql, ')');
+    pfree(value);
+    return true;
 }
 
 static bool
@@ -1605,23 +1659,18 @@ apply_schema_alter(Oid oid, const PrismSchema *old, const PrismSchema *new, Tupl
         }
         else
         {
-            PrismCell missing;
-            Datum value = getmissingattr(desc, after->attnum, &missing.is_null);
-            char *literal = missing.is_null ? NULL : duckdb_column_value(after, value);
+            bool is_null;
+            Datum value = getmissingattr(desc, after->attnum, &is_null);
 
             if (after->attnum <= old->columns[old->count - 1].attnum ||
-                (missing.is_null && after->not_null) ||
-                (after->type == NUMERICOID && literal && strcmp(literal, "NaN") == 0))
+                (is_null && after->not_null))
                 return false;
             *added = true;
             alter_column(&sql, oid, "ADD COLUMN", after->name);
             appendStringInfoChar(&sql, ' ');
             append_duck_type(&sql, after);
-            if (literal)
-            {
-                append_default(&sql, after, literal);
-                pfree(literal);
-            }
+            if (!is_null && !append_default(&sql, after, value))
+                return false;
             appendStringInfoString(&sql, "; ");
             if (after->not_null)
             {
@@ -2428,6 +2477,33 @@ matches_decoded_tuple(const PrismTable *table, TupleDesc desc)
     return true;
 }
 
+/* Use the historic relcache entry. A transaction can drop a key, change
+ * rows, and restore the original definition before refresh_sources sees it.
+ * An UPDATE without an old tuple only implies an unchanged mirror key if
+ * every key column participated in the replica identity at that point. */
+static bool
+identity_covers_key(Relation relation, const PrismSchema *schema)
+{
+    Bitmapset *identity;
+    bool covered = true;
+
+    if (relation->rd_rel->relreplident != REPLICA_IDENTITY_DEFAULT)
+        return false;
+    identity = RelationGetIdentityKeyBitmap(relation);
+    for (int i = 0; i < schema->key_count; i++)
+    {
+        AttrNumber attnum = schema->columns[schema->key_indexes[i]].attnum;
+
+        if (!bms_is_member(attnum - FirstLowInvalidHeapAttributeNumber, identity))
+        {
+            covered = false;
+            break;
+        }
+    }
+    bms_free(identity);
+    return covered;
+}
+
 static void
 prism_decode_startup(LogicalDecodingContext *ctx, OutputPluginOptions *options, bool is_init)
 {
@@ -2465,7 +2541,8 @@ prism_decode_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
     }
 
     desc = RelationGetDescr(relation);
-    if (!matches_decoded_tuple(table, desc))
+    if (!matches_decoded_tuple(table, desc) ||
+        (change->action != REORDER_BUFFER_CHANGE_INSERT && !identity_covers_key(relation, table->schema)))
     {
         mark_recopy(source, table);
         return;
@@ -2475,7 +2552,10 @@ prism_decode_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
 
     if ((change->action == REORDER_BUFFER_CHANGE_DELETE && !old_row) ||
         (change->action != REORDER_BUFFER_CHANGE_DELETE && !new_row))
-        elog(ERROR, "pg_prism logical change has no required row");
+    {
+        mark_recopy(source, table);
+        return;
+    }
     if ((old_row && !read_change_key(table->schema, old_row, desc, &old_key)) ||
         (new_row && !read_change_key(table->schema, new_row, desc, &new_key)))
     {

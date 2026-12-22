@@ -53,7 +53,7 @@ def route_test(node):
         result = run(args, sql, check=False)
         assert result.returncode and message in result.stderr, result.stderr
 
-    def division_error(query, mode):
+    def query_error(query, mode):
         args = [node.bindir / "psql", "-XAtq", "-vON_ERROR_STOP=1", *node.connection, "-d", "postgres"]
         result = run(args, "\\set VERBOSITY verbose\n" + mode + query + ";", check=False)
         error = re.search(r"^ERROR:\s+(\w{5}): (.+)$", result.stderr, re.MULTILINE)
@@ -267,7 +267,8 @@ def route_test(node):
                    EXCEPTION WHEN feature_not_supported THEN
                        NULL;
                    END $$;""")
-        if node.pg("SELECT to_regcollation('public.prism_en') IS NOT NULL") == "t":
+        host_icu = node.pg("SELECT to_regcollation('public.prism_en') IS NOT NULL") == "t"
+        if host_icu and node.pg("SHOW prism.icu_enabled") == "on":
             node.pg("CREATE COLLATION prism_tr (provider=icu,locale='tr-TR');")
             compare_report("""WITH labels AS (SELECT id,CASE id WHEN 1 THEN 'ΟΣ' WHEN 2 THEN 'ος'
                                WHEN 3 THEN 'Äx' WHEN 4 THEN 'FIRST' ELSE 'a%' END AS label FROM sales)
@@ -282,6 +283,12 @@ def route_test(node):
                            "SELECT id,memo COLLATE prism_en ILIKE $1 ESCAPE '!' FROM sales ORDER BY id; ")
             icu_calls = "EXECUTE icu_match('F_RST'); EXECUTE icu_match(NULL); EXECUTE icu_match('f!_rst');"
             assert node.pg("SET prism.require_mirror=on; " + icu_prepare + icu_calls) == node.pg(icu_prepare + icu_calls)
+        elif host_icu:
+            # A package built without ICU can be installed on an ICU-capable host.
+            icu = "SELECT id FROM sales WHERE memo COLLATE prism_en ILIKE 'F%' ORDER BY id"
+            assert node.pg("SET prism.enabled=on; " + icu) == node.pg(icu) == "1"
+            assert MIRROR not in node.pg("SET prism.enabled=on; " + EXPLAIN + icu)
+            assert query_error(icu, "SET prism.require_mirror=on; ")[0] == "55000"
         find_report = ('SET plan_cache_mode=force_generic_plan; PREPARE find_report(text) AS '
                        'SELECT id,memo COLLATE "C" ILIKE $1 AS match FROM sales ORDER BY id; ')
         calls = "EXECUTE find_report('f_rst'); EXECUTE find_report(NULL); EXECUTE find_report('%l%');"
@@ -460,6 +467,35 @@ def route_test(node):
 
         native = "SET prism.enabled=off; "
         strict = "SET prism.require_mirror=on; "
+        prefer = "SET prism.enabled=on; "
+        compare_report("SELECT trim(chr(160)||memo||chr(160)), ltrim(chr(160)||memo), "
+                       "rtrim(memo||chr(160)), trim(' '||memo||' ') FROM sales ORDER BY id",
+                       "trim(", "ltrim(", "rtrim(")
+        compare_report("SELECT to_hex(a4),to_hex(a8),to_hex(a4-1) FROM divisions WHERE id<8 ORDER BY id",
+                       "lower(right(to_hex(")
+        compare_report("SELECT split_part(memo,'e',1),ntile(2) OVER (ORDER BY id) FROM sales ORDER BY id",
+                       "split_part(", "ntile(")
+        for query in (
+            "SELECT date_trunc('century',fee_time) FROM fees WHERE id<5 ORDER BY id",
+            "SELECT ntile(id) OVER (ORDER BY id) FROM divisions ORDER BY id",
+            "SELECT id >> 33 FROM divisions ORDER BY id",
+        ):
+            assert node.pg(prefer + query) == node.pg(native + query), query
+            assert query_error(query, strict)[0] == "55000", query
+        invalid_field = "SELECT split_part(memo,'_',0) FROM sales"
+        assert query_error(invalid_field, prefer) == query_error(invalid_field, native)
+        assert query_error(invalid_field, strict)[0] == "55000"
+        for query, width in (
+            ("SELECT id FROM divisions WHERE id + 2147483647 > 2147483640", "integer"),
+            ("SELECT a2 + b2 FROM divisions WHERE id=7", "smallint"),
+            ("SELECT a4 - 1 FROM divisions WHERE id=8", "integer"),
+            ("SELECT a8 * 2 FROM divisions WHERE id=7", "bigint"),
+            ("SELECT (a4 + 1) - 1 FROM divisions WHERE id=7", "integer"),
+        ):
+            expected = ("22003", f"{width} out of range")
+            for mode in (native, prefer, strict):
+                assert query_error(query, mode) == expected, (query, mode)
+        print("PASS: checked integer arithmetic, whitespace, hex, and expression fallback", flush=True)
         widths = {2: "smallint", 4: "integer", 8: "bigint"}
         pairs = [(left, right) for left in widths for right in widths]
         quotients = ", ".join(f"a{left} / b{right} AS div_{left}_{right}" for left, right in pairs)
@@ -480,16 +516,16 @@ def route_test(node):
 
         for left, right in pairs:
             zero = f"SELECT a{left} / b{right} FROM divisions WHERE id=9"
-            assert division_error(zero, strict) == division_error(zero, native) == ("22012", "division by zero"), zero
+            assert query_error(zero, strict) == query_error(zero, native) == ("22012", "division by zero"), zero
             if left >= right:
                 overflow = f"SELECT a{left} / b{right} FROM divisions WHERE id=8"
                 expected = ("22003", f"{widths[left]} out of range")
-                assert division_error(overflow, strict) == division_error(overflow, native) == expected, overflow
+                assert query_error(overflow, strict) == query_error(overflow, native) == expected, overflow
         zero = "SELECT a8 / b8 FROM divisions WHERE id=9"
         overflow = "SELECT a8 / b8 FROM divisions WHERE id=8"
-        assert division_error(EXPLAIN + zero, strict) == ("22012", "division by zero")
-        assert division_error(EXPLAIN + overflow, strict) == ("22003", "bigint out of range")
-        assert division_error(zero, "SET prism.enabled=on; ") == ("22012", "division by zero")
+        assert query_error(EXPLAIN + zero, strict) == ("22012", "division by zero")
+        assert query_error(EXPLAIN + overflow, strict) == ("22003", "bigint out of range")
+        assert query_error(zero, "SET prism.enabled=on; ") == ("22012", "division by zero")
         print("PASS: integer division pushdown, all nine type pairs, zero, and overflow", flush=True)
 
         custom_function = "SELECT plus_ten(id) FROM sales ORDER BY id"
@@ -497,8 +533,10 @@ def route_test(node):
         assert MIRROR not in node.pg("SET prism.enabled=on; " + EXPLAIN + custom_function)
         unbound = "SELECT id,quote_ident(memo) FROM sales ORDER BY id"
         assert node.pg("SET prism.enabled=on; " + unbound) == node.pg(unbound)
-        unbound_plan = node.pg("SET prism.enabled=on; " + EXPLAIN + unbound)
+        # A failed profiling probe must restore the executor's memory context.
+        unbound_plan = node.pg("SET prism.enabled=on; " + EXPLAIN + unbound + "; SELECT count(*) FROM sales;")
         assert HEAP in unbound_plan and "could not start" in unbound_plan, unbound_plan
+        assert unbound_plan.endswith("\n5"), unbound_plan
         reject("\\set VERBOSITY verbose\nSET prism.require_mirror=on; " + unbound + ";", "55000")
         regex_alternatives = "SELECT regexp_replace(memo, '(O|O'')', 'X') FROM sales WHERE id=2"
         assert node.pg("SET prism.enabled=on; " + regex_alternatives) == node.pg(regex_alternatives) == "XReilly"
