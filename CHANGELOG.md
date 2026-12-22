@@ -1,5 +1,23 @@
 # Changelog / 变更记录
 
+## Unreleased / 未发布
+
+- Rebuild the affected mirror if an update or delete loses its replica
+  identity within a transaction. Preserve BC timestamps and isolate
+  out-of-range values to the affected table.
+- Fix integer overflow checks, default trimming, hexadecimal output and
+  the memory context used when `EXPLAIN ANALYZE` falls back to PostgreSQL.
+  Restrict pushdown for expressions with different DuckDB semantics.
+- Upgrade both `pg_prism` and the bundled `pg_duckdb` together. Each node
+  rescans registered tables once to replace potentially stale mirrors.
+
+- 事务中途丢失复制标识时，更新和删除触发单表重建。修正公元前时间戳，
+  超出可表示范围的值只影响所在表。
+- 修复整数溢出检查、默认空格裁剪、十六进制输出和 `EXPLAIN ANALYZE`
+  回退时的内存上下文清理。限制两端语义不同的表达式下推。
+- 请同时升级 `pg_prism` 和配套的 `pg_duckdb`。每个节点会重新扫描一次
+  已登记的源表，替换可能含有错误数据的旧镜像。
+
 ## 0.1.11 · CDC batch writes / CDC 批量写入
 
 - Choose the DuckDB write statement per table and CDC batch. Insert-only

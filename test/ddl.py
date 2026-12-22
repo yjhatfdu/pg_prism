@@ -26,6 +26,13 @@ def ddl_test(node):
     def apply(source, sql):
         lsn = node.pg(f"{sql}; SELECT pg_current_wal_flush_lsn();").splitlines()[-1]
         wait_for(lambda: caught_up(source, lsn), "t")
+        return lsn
+
+    def compare(query, lsn):
+        heap = node.pg(query)
+        for mode in ("enabled", "require_mirror"):
+            actual = node.pg(f"SET prism.{mode}=on; SET prism.min_lsn='{lsn}'; " + query)
+            assert actual == heap, (query, mode, actual, heap)
 
     try:
         node.initialize()
@@ -129,10 +136,66 @@ def ddl_test(node):
         assert read("schema_only", "r['id'],r['score']") == "1|2.50\n2|2.50\n3|3.75\n4|4.50"
         assert node.pg("SELECT snapshot_rows FROM prism.status WHERE source='schema_only'::regclass;") == "1"
 
+        # The committed schema alone cannot tell us whether the old key was in WAL.
+        apply("keys", """
+            CREATE TABLE keys(id int, region int, amount int, PRIMARY KEY(id,region));
+            INSERT INTO keys VALUES(1,1,101),(2,1,102),(3,1,103);
+            SELECT prism.create_mirror('keys')
+        """)
+        drop = "ALTER TABLE keys DROP CONSTRAINT keys_pkey;"
+        restore = "ALTER TABLE keys ADD PRIMARY KEY(id,region);"
+        nothing = "ALTER TABLE keys REPLICA IDENTITY NOTHING;"
+        default = "ALTER TABLE keys REPLICA IDENTITY DEFAULT;"
+        rows = "SELECT id,region,amount FROM keys ORDER BY id,region;"
+        for change in (
+            drop + "UPDATE keys SET id=8 WHERE id=1;" + restore,
+            nothing + "UPDATE keys SET id=9 WHERE id=8;" + default,
+            drop + "ALTER TABLE keys ADD PRIMARY KEY(id); UPDATE keys SET region=2 WHERE id=9;" + drop + restore,
+            drop + "DELETE FROM keys WHERE id=2;" + restore,
+            nothing + "DELETE FROM keys WHERE id=3;" + default,
+        ):
+            lsn = apply("keys", "BEGIN; " + change + " COMMIT")
+            assert node.pg(f"SELECT prism.wait_until_applied('{lsn}', 5000)") == "t"
+            compare(rows, lsn)
+            compare("SELECT count(*),sum(amount) FROM keys;", lsn)
+
+        # Snapshot, CDC, and a fast ADD COLUMN default must preserve the same instant.
+        lsn = apply("moments", """
+            CREATE TABLE moments(id int PRIMARY KEY, ts timestamp, tz timestamptz);
+            INSERT INTO moments VALUES
+              (1,'0001-02-03 11:22:33.456789 BC','0001-02-03 11:22:33.456789+00 BC'),
+              (2,'-infinity','infinity'),(3,'infinity','-infinity'),(4,NULL,NULL);
+            SELECT prism.create_mirror('moments')
+        """)
+        compare("SELECT id,ts,tz FROM moments ORDER BY id;", lsn)
+        lsn = apply("moments", """
+            UPDATE moments SET ts='0999-01-01 10:00:00 BC', tz='0999-01-01 10:00:00+08 BC' WHERE id=4;
+            ALTER TABLE moments ADD COLUMN origin timestamp DEFAULT '0001-01-01 BC',
+                ADD COLUMN instant timestamptz DEFAULT '0001-01-01 12:23:34+00 BC'
+        """)
+        compare("SELECT id,ts,tz,origin,instant FROM moments ORDER BY id;", lsn)
+        compare("SELECT count(*) FROM moments WHERE ts < timestamp '0001-01-01';", lsn)
+
+        # A valid PG value beyond the adapter's range only invalidates this table.
+        apply("keep", """BEGIN;
+            INSERT INTO moments(id,ts) VALUES (5,'294276-12-31 23:59:59.999999');
+            INSERT INTO keep VALUES (5,50);
+            COMMIT""")
+        wait_for(lambda: node.pg("SELECT reason FROM prism.status WHERE source='moments'::regclass;"),
+                 "source_data_not_representable")
+        assert node.pg("SET prism.require_mirror=on; SELECT sum(amount) FROM keep;") == "150"
+        lsn = apply("moments", "UPDATE moments SET ts='294246-12-31 23:59:59.999999' WHERE id=5")
+        compare("SELECT id,ts FROM moments ORDER BY id;", lsn)
+
         assert node.pg("SELECT snapshot_rows FROM prism.status WHERE source='keep'::regclass;") == "1"
         assert node.pg("SELECT prism.reader_sql('keep'::regclass);") == reader
         assert node.pg("SELECT worker_pid,slot_name FROM prism.status,pg_replication_slots "
                        "WHERE source='keep'::regclass AND plugin='pg_prism';") == f"{pid}|{slot}"
+        node.stop()
+        node.start()
+        wait_for(lambda: caught_up("keys", lsn), "t")
+        compare(rows, lsn)
+        compare("SELECT id,ts,tz,origin,instant FROM moments ORDER BY id;", lsn)
     except Exception:
         if node.log.exists():
             print("\n".join(node.log.read_text().splitlines()[-26:]))
@@ -144,9 +207,9 @@ def ddl_test(node):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pg-bin", type=Path, required=True)
-    parser.add_argument("--duckdb-extension-dir", type=Path, required=True)
+    parser.add_argument("--duckdb-extension-dir", type=Path)
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="prism-ddl-", dir="/tmp") as directory:
-        ddl_test(Node(options.pg_bin.resolve(), options.duckdb_extension_dir.resolve(),
+        ddl_test(Node(options.pg_bin.resolve(), options.duckdb_extension_dir and options.duckdb_extension_dir.resolve(),
                       Path(directory).resolve()))
-    print("PASS: typed schema, in-place and rewriting DDL, transactional DDL, truncation and unaffected mirror")
+    print("PASS: DDL, transient replica identities, timestamp bounds, unaffected mirrors and restart")

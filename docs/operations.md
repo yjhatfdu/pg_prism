@@ -82,6 +82,8 @@ PG 18 主库需要设置 `wal_level = logical` 并重启，可用 `SHOW wal_leve
 
 ### 持久槽和 WAL 上限
 
+从 0.1.11 或更早版本升级时，请同时安装新版 `pg_prism` 和配套的 `pg_duckdb`，然后重启 PostgreSQL。旧镜像可能含有多余的旧主键行或错误的公元前时间戳。首次启动时，每个节点保留登记并从源表全量重建一次旧镜像。请预留扫描和追赶 WAL 的时间，在 `prism.status` 确认镜像恢复为 `ready` 后再使用严格镜像模式。
+
 槽名为 `pg_prism_<数据库 OID>`，首次快照在 DuckDB 提交后才将槽持久化。重启时，worker 核对集群、角色、WAL 时间线、镜像登记及槽位置，匹配后保留 DuckDB 镜像并继续解码。槽丢失或失效、时间线变化、镜像与源定义不匹配等情况会触发重新取快照。
 
 `prism.max_slot_wal_keep_size` 默认 `10GB`，可在 `postgresql.conf` 或用 `ALTER SYSTEM` 修改并 reload，`-1` 关闭此检查。主库取本地已刷盘位置，备库取本地已重放位置，减去槽仍需要的最早 WAL 位置。旧事务也可能使该位置无法推进。超过上限后，worker 持久化暂停状态、删除自己的逻辑槽并关闭镜像查询路由。此时 `prism.status.state` 显示 `paused`。优先镜像模式回退到 PostgreSQL，严格镜像模式返回错误。暂停跨重启保留。调整配置后，在发生暂停的节点执行 `SELECT prism.resume_mirrors();`。只读热备也可执行，worker 只在本节点建槽、取快照和追赶 WAL。
@@ -117,9 +119,13 @@ Worker 根据 PostgreSQL OID 绑定源表，每张镜像的内部名称为 `pris
 
 源表使用默认 replica identity 和不可延迟的主键。主键支持 `smallint`、`integer`、`bigint`、`text`、`varchar` 和 `uuid`，可混合组成复合键。字符串键须使用确定性排序规则。CDC 按完整主键合批，UPDATE 改动任一键列时记录旧键删除和新键写入。
 
+解码每次更新和删除时，worker 检查变更当时的复制标识。如果默认复制标识未覆盖完整镜像主键，或删除缺少旧行，worker 会单独重建该表。即使同一事务在提交前恢复了原主键，这项检查仍然生效。
+
 当前初始化按行读取 Heap，由 Appender 在 worker 内批量写入，没有 libpq 或 Quack 往返。PG 19.0 实验构建已通过 DuckDB `postgres` 扩展的并行快照导入和 CDC 校验，覆盖主库及物理热备。`pg_duckdb` 的进程内扫描器也能沿用活动 PG 快照，可用于后续并行扫描和向量化导入实验。[Scanner 实验和吞吐结果](initialization-postgres-experiment.md) · [pg_duckdb 扫描器](https://github.com/duckdb/pg_duckdb/blob/4e921ffbe4a16b3caec6cf24ca0151fa9d88032d/src/scan/postgres_table_reader.cpp#L77)
 
 支持的列类型包括布尔、三种整数、浮点、文本、`varchar`、UUID、日期、时间戳和带时区时间戳。`numeric(p,s)` 映射到同精度的 DuckDB `DECIMAL`，要求 `p <= 38` 且 `0 <= s <= p`。含 `NaN` 的表标为 `invalid`，数据修正后触发单表重建。生成列仍属后续范围。PG 默认值由源表求值并作为行数据复制，镜像用于查询。
+
+`timestamp` 和 `timestamptz` 支持公元前时间及正负无穷。有限值必须早于 `294247-01-01 00:00:00`，带时区的值按 UTC 判断。越界时只有该表标为 `invalid`，原因是 `source_data_not_representable`。
 
 | PostgreSQL 操作 | pg_prism 行为 |
 | --- | --- |
@@ -131,6 +137,8 @@ Worker 根据 PostgreSQL OID 绑定源表，每张镜像的内部名称为 `pris
 新增和需要重扫的结构同步只扫描受影响的表。Worker 用单表快照的事务可见性过滤已包含的 WAL 变更，沿用已有逻辑槽。受影响的镜像在结构同步、复制和追赶时暂缓发放新的读入口，其他镜像继续由共享 Quack 查询。大表复制仍由同一个 worker 执行，因此复制期间可能累积 CDC 待处理 WAL。收到缺少未改动 TOAST 列内容的变更时，worker 会重扫该表。
 
 ## 回归检查
+
+PG 19.0 开启断言构建的 `pg_dump` 在仅安装 `pg_duckdb` 时也可能触发 `DOTypeNameCompare` 断言。上述版本的备份恢复测试请使用同版本的发布版 `pg_dump`。
 
 安装完成后可在仓库根目录运行隔离集群验收。`test/sql_activation.py` 在 PG 18 上设置 `wal_level = logical`，在 PG 19 上使用默认 WAL 配置，验证双库在线启用、重启恢复、dump/restore、卸载清理和物理热备在线发现。
 
