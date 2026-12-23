@@ -119,13 +119,15 @@ tools/build-package.sh 18.7 "$PWD/results/ci/local-pg18.7"
 Choose the archive and its checksum file for your exact PostgreSQL patch release and architecture. Stop the target server before installing the package. On macOS, use `shasum -a 256 -c` for the checksum step. [GitHub Releases](https://github.com/yjhatfdu/pg_prism/releases)
 
 ```sh
-archive=pg_prism-0.1.11-pg18.7-linux-amd64.tar.gz
+archive=pg_prism-0.1.12-pg18.7-linux-amd64.tar.gz
 sha256sum -c "$archive.sha256"
 tar -xzf "$archive"
 "./${archive%.tar.gz}/install.sh" /path/to/pg_config
 ```
 
 Use an account with write access to both PostgreSQL install directories. The installer checks the PostgreSQL version, platform, runtime requirements, and payload hashes. If installation fails, the installer restores any files it replaced from temporary backups.
+
+**Upgrading from 0.1.11 or earlier** requires the matching `pg_prism` and `pg_duckdb` from the same package. After restart, each node rebuilds its older mirrors once. Allow time for full scans and WAL catch-up. Check [mirror readiness](operations.en.md#durable-slots-and-wal-retention) before requiring mirror queries. The SQL extension version remains `0.1.8`.
 
 Both PostgreSQL modules load one DuckDB 2.0.1 library from `$(pg_config --pkglibdir)/pg_prism/` by a module-relative path. The installer leaves any DuckDB library in the parent directory alone. The macOS adapter links LZ4 statically, and Linux uses the operating system's LZ4 and C++ runtime. Quack and httpfs live under `$(pg_config --sharedir)/extension/pg_prism/`. The build verifies the hashes of the official platform-specific assets, and DuckDB verifies their signatures at load time.
 

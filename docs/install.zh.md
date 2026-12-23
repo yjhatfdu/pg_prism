@@ -119,13 +119,15 @@ tools/build-package.sh 18.7 "$PWD/results/ci/local-pg18.7"
 选择与 PostgreSQL 小版本及 CPU 架构对应的归档，将归档与校验文件置于同一目录。核对校验和，并在安装前停止目标实例。macOS 使用 `shasum -a 256 -c` 核对校验和。[GitHub Releases](https://github.com/yjhatfdu/pg_prism/releases)
 
 ```sh
-archive=pg_prism-0.1.11-pg18.7-linux-amd64.tar.gz
+archive=pg_prism-0.1.12-pg18.7-linux-amd64.tar.gz
 sha256sum -c "$archive.sha256"
 tar -xzf "$archive"
 "./${archive%.tar.gz}/install.sh" /path/to/pg_config
 ```
 
 使用有权写入两个 PostgreSQL 安装目录的账户。安装器会检查 PostgreSQL 版本、平台、运行库和包内文件的校验和。安装失败时，安装器从临时备份恢复已替换的文件。
+
+**从 0.1.11 或更早版本升级**时，请同时安装同一包内的 `pg_prism` 和 `pg_duckdb`。重启后每个节点会全量重建一次旧镜像。请预留扫描和追赶 WAL 的时间，确认[镜像就绪](operations.md#持久槽和-wal-上限)后再使用严格镜像模式。SQL 扩展版本仍为 `0.1.8`。
 
 两个 PostgreSQL 模块通过相对路径加载 `$(pg_config --pkglibdir)/pg_prism/` 中同一份 DuckDB 2.0.1 动态库。父目录中已有的 DuckDB 文件会保留。macOS 适配器静态链接 LZ4，Linux 使用宿主系统的 LZ4 和 C++ 运行库。Quack 和 httpfs 安装到 `$(pg_config --sharedir)/extension/pg_prism/`。构建时校验对应平台官方文件的哈希，DuckDB 加载时检查签名。
 

@@ -1,6 +1,6 @@
 # Changelog / 变更记录
 
-## Unreleased / 未发布
+## 0.1.12 · Mirror correctness / 镜像数据与查询结果修复
 
 - Rebuild the affected mirror if an update or delete loses its replica
   identity within a transaction. Preserve BC timestamps and isolate
